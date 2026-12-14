@@ -5,6 +5,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-14
+
+### Added
+- **Native SLS log search.** Search original log bodies from Ask or `nl2sql_logs`, even when `content` has no SQL index. Inspect up to 500 recent candidates, preview redacted JSON and jump from a common message to matching records. Full-text totals and sample counts are shown separately.
+- **Log examples and trends.** Open matching log examples from supported full-text counts. Minute charts for complete, explicitly bounded SLS counts include minutes without matches and show the average over the whole interval. The original table retains the SQL rows.
+
+### Changed
+- Single-value cards show the number directly. Wide single-row results keep all fields visible. Changing chart type retains the privacy-limited result summary. Schema samples are labeled as historical.
+- Reconciliation shows how many unique keys on each side occur on the other side. Incomplete comparisons are marked when either side is truncated.
+
+### Fixed
+- Keep data-source and result controls out of ordinary chats when opening a window or switching presets.
+- Prevent missing labels and negative zero from invalidating drill-down and attribution tool responses.
+
+### Privacy
+- Raw log samples are excluded from automatic reply attachments. Native search respects resource grants and is unavailable with row rules, hidden or masked column policies, or a viewer role. Review redacted content before sharing it.
+
 ## [0.20.0] - 2026-12-14
 
 ### Added
@@ -291,7 +308,8 @@ These features are tested with local databases and fake IM / Lark servers; real 
 
 - Redesigned UI; Lark push (Markdown and native charts); access control, feedback loop, dashboard global filters; PostgreSQL / Elasticsearch, SSH tunnels, privacy settings, automatic overviews, scheduled reports; semantic layer, ER graph, scan guard, history and audit, dashboards; first version.
 
-[Unreleased]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.18.0...v0.18.1

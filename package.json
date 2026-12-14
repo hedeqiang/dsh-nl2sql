@@ -1,6 +1,6 @@
 {
   "name": "@hedeqiang/dsh-nl2sql",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Ask MySQL, PostgreSQL, Elasticsearch, Alibaba Cloud SLS and CSV/Excel in plain language inside DeepSeek Harness. Includes charts, dashboards, alerts and IM bots.",
   "type": "module",
   "bin": {
