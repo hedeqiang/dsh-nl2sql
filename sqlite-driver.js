@@ -151,6 +151,10 @@ class ReadSession {
     this.db = new DatabaseSync(file, { readOnly: true, allowExtension: false, timeout: 5000, defensive: true, limits: { attach: 0, length: 64 * 1024 * 1024 } })
     try { this.db.enableDefensive?.(true) } catch {}
     this.db.setAuthorizer((action, a1, a2) => {
+      if (action === A.READ && this.allowedTable && a1 !== this.allowedTable) {
+        this.denied = `表 ${a1} 不在当前查询范围内`
+        return 1
+      }
       if (action === A.SELECT || action === A.READ || action === A.RECURSIVE) return 0
       if (action === A.FUNCTION) {
         if (FORBIDDEN_FUNCTIONS.has(String(a2 ?? '').toLowerCase())) { this.denied = `函数 ${a2}`; return 1 }
@@ -236,7 +240,7 @@ class ReadSession {
     return { version: SQLITE_VERSION, tableCount: this.userTables().length }
   }
 
-  introspect({ deadline = Infinity } = {}) {
+  introspect({ deadline = Infinity, allowedTable } = {}) {
     const meta = this.meta()
     const list = this.userTables()
     const tables = []
@@ -244,6 +248,7 @@ class ReadSession {
     const foreignKeys = []
     const indexes = []
     for (const t of list) {
+      if (allowedTable && t.name !== allowedTable) continue
       if (Date.now() > deadline) throw fail('query/timeout', '读取表结构超时')
       const m = meta.get(t.name)
       const comment = m ? [m.source ? `来源：${m.source}` : '', m.updated_at ? `导入于 ${new Date(Number(m.updated_at)).toLocaleString('zh-CN', { hour12: false })}` : ''].filter(Boolean).join('，') : ''
@@ -267,6 +272,7 @@ class ReadSession {
       }
       if (t.type !== 'view') {
         for (const fk of this.objects('SELECT "table" AS ref, "from" AS col, "to" AS refCol FROM pragma_foreign_key_list(?) ORDER BY id, seq', t.name)) {
+          if (allowedTable && fk.ref !== allowedTable) continue
           let refCol = fk.refCol
           if (refCol === null) refCol = this.objects('SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk', fk.ref)[0]?.name ?? 'rowid'
           foreignKeys.push({ from: { table: t.name, column: fk.col }, to: { table: fk.ref, column: refCol } })
@@ -278,7 +284,7 @@ class ReadSession {
 
   explain(sql) {
     const plan = this.objects(`EXPLAIN QUERY PLAN ${sql}`).map(r => ({ id: r.id, parent: r.parent, detail: r.detail }))
-    const tables = this.userTables().filter(t => t.type === 'table').map(t => t.name)
+    const tables = this.allowedTable ? [this.allowedTable] : this.userTables().filter(t => t.type === 'table').map(t => t.name)
     // Aliases: FROM/JOIN <name> [AS] <alias>
     const alias = new Map()
     const identRe = '("(?:[^"]|"")+"|`[^`]+`|\\[[^\\]]+\\]|[\\p{L}\\p{N}_$]+)'
@@ -313,14 +319,17 @@ class ReadSession {
   }
 
   run(op, args) {
-    switch (op) {
-      case 'query': return this.query(args.sql, args)
-      case 'explain': return this.explain(args.sql)
-      case 'sample': return this.sample(args.table, args.column)
-      case 'introspect': return this.introspect(args)
-      case 'info': return this.info()
-      default: throw new Error(`unknown op ${op}`)
-    }
+    if (op === 'tables') return this.userTables().map(t => t.name)
+    if (op === 'introspect') return this.introspect(args)
+    if (op === 'info') return this.info()
+    this.ping ??= this.db.prepare('SELECT 1 FROM sqlite_master LIMIT 1')
+    this.allowedTable = args.allowedTable
+    try {
+      if (op === 'query') return this.query(args.sql, args)
+      if (op === 'explain') return this.explain(args.sql)
+      if (op === 'sample') return this.sample(args.table, args.column)
+      throw new Error(`unknown op ${op}`)
+    } finally { this.allowedTable = undefined }
   }
 
   close() {
@@ -414,6 +423,7 @@ export class SqliteDriver {
 
   async call(op, args, timeoutMs) {
     this.ensureFile()
+    args = { ...args, allowedTable: this.conf.queryScope?.table }
     const deadline = Date.now() + timeoutMs
     if (!this.useWorker) {
       this.local ??= new ReadSession(this.file)
@@ -463,6 +473,11 @@ export class SqliteDriver {
       grants: ['read-only connection (readOnly, defensive, ATTACH disabled)', 'authorizer: SELECT / read PRAGMA only', 'extension loading disabled', `file size: ${bytes} bytes`],
       warnings: [],
     }
+  }
+
+  async listResources(kind) {
+    if (kind !== 'tables') throw fail('sqlite/invalid', 'SQLite 仅支持列出表')
+    return this.call('tables', {}, 10000)
   }
 
   async introspect(timeoutMs = 30000) {

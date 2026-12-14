@@ -3,6 +3,7 @@
  * Mixed into the service prototype by index.js; `this` is the service.
  */
 import { normalizeFilters } from '../filters.js'
+import { isDeepStrictEqual } from 'node:util'
 import { referencedTables } from '../policy.js'
 import { admitSql } from '../sql-guard.js'
 import { UserError, newId, overviewPlans, requireText, upsert } from './shared.js'
@@ -10,6 +11,14 @@ import { UserError, newId, overviewPlans, requireText, upsert } from './shared.j
 /** Widget width: 'third' | 'half' | 'full' (anything else → 'half'). */
 export function widgetWidth(width) {
   return width === 'full' || width === 'third' ? width : 'half'
+}
+
+// Existing SLS definitions and older clients use slsScope. Keep both keys on
+// replay, always preferring the canonical scope when the user edited a target.
+export function savedScope(record) {
+  const queryScope = record.queryScope ?? record.slsScope
+  if (!queryScope) return {}
+  return queryScope.project ? { queryScope, slsScope: queryScope } : { queryScope }
 }
 
 export const methods = {
@@ -79,11 +88,12 @@ export const methods = {
     return { ok: true }
   },
 
-  async pinWidget({ title, sql, datasourceId, chart, width, dashboardId }) {
-    const ds = this.requireDatasource(datasourceId)
+  async pinWidget({ title, sql, datasourceId, chart, width, dashboardId, queryScope, slsScope }) {
+    const ds = this.scopedDatasource(this.requireDatasource(datasourceId), queryScope ?? slsScope)
     admitSql(sql, { dialect: ds.type ?? 'mysql' })
     const d = dashboardId ? this.requireDashboard(dashboardId) : this.currentDashboardObj()
     const widget = { id: newId('w'), title: String(title || 'Untitled').slice(0, 120), sql, datasourceId: ds.id, chart: chart ?? { type: 'table' }, width: widgetWidth(width), createdAt: Date.now() }
+    Object.assign(widget, this.scopeFields(ds))
     d.widgets.push(widget)
     this.syncLegacyDashboard()
     await this.save()
@@ -108,16 +118,21 @@ export const methods = {
   async runWidget(id, filters, { useCache = true, actor } = {}) {
     const { w, d } = this.findWidget(id)
     if (!w) throw new UserError('nl2sql/unknown-widget', '看板组件不存在')
-    return this.runQuery({ governed: true, sql: w.sql, datasourceId: w.datasourceId, title: w.title, chart: w.chart, source: 'dashboard', confirmScan: true, filters: filters ?? d.filters ?? [], useCache, actor })
+    if (!w.queryScope && !w.slsScope && this.findDatasource(w.datasourceId)?.type === 'sls') throw new UserError('nl2sql/invalid', '看板组件缺少固定的 SLS 查询范围，请重新固定图表')
+    return this.runQuery({ governed: true, sql: w.sql, datasourceId: w.datasourceId, ...savedScope(w), title: w.title, chart: w.chart, source: 'dashboard', confirmScan: true, filters: filters ?? d.filters ?? [], useCache, actor })
   },
 
-  async updateWidget({ id, title, chart, width, sql }) {
+  async updateWidget({ id, title, chart, width, sql, queryScope, slsScope }) {
     const { w } = this.findWidget(id)
     if (!w) throw new UserError('nl2sql/unknown-widget', '看板组件不存在')
+    if (sql !== undefined) admitSql(sql, { dialect: this.findDatasource(w.datasourceId)?.type ?? 'mysql' })
+    const fields = queryScope !== undefined || slsScope !== undefined
+      ? this.scopeFields(this.scopedDatasource(this.requireDatasource(w.datasourceId), queryScope ?? slsScope)) : null
     if (title !== undefined) w.title = requireText(title, 'title', 120)
     if (chart !== undefined) w.chart = chart
     if (width !== undefined) w.width = widgetWidth(width)
-    if (sql !== undefined) { admitSql(sql, { dialect: this.findDatasource(w.datasourceId)?.type ?? 'mysql' }); w.sql = sql }
+    if (sql !== undefined) w.sql = sql
+    if (fields) { delete w.queryScope; delete w.slsScope; Object.assign(w, fields) }
     await this.save()
     return w
   },
@@ -152,7 +167,8 @@ export const methods = {
       (!resultsOnly || h.resultId) &&
       (!status || h.status === status || (status === 'ok' && h.status === undefined)) &&
       (!source || h.source === source) &&
-      (!q || h.sql.toLowerCase().includes(q) || (h.title ?? '').toLowerCase().includes(q)) })
+      (!q || h.sql.toLowerCase().includes(q) || (h.title ?? '').toLowerCase().includes(q) ||
+        this.scopeLabel(h.queryScope ?? h.slsScope).toLowerCase().includes(q)) })
   },
 
   /**
@@ -160,7 +176,7 @@ export const methods = {
    * question (`title`) for a data source (used by "最近的提问" where one row
    * stands for repeated asks of the same question).
    */
-  async deleteHistory({ id, ids, title, datasourceId } = {}) {
+  async deleteHistory({ id, ids, title, datasourceId, queryScope, slsScope } = {}) {
     const list = [...new Set([...(ids ?? []), ...(id ? [id] : [])].map(String))]
     if (!list.length && !title) throw new UserError('nl2sql/invalid', '缺少要删除的历史记录')
     let deleted = 0
@@ -168,7 +184,9 @@ export const methods = {
       if (this.records.get('history', x)) { this.records.delete('history', x); deleted++ }
     }
     if (title) {
-      const same = this.records.list('history', { ref: datasourceId, limit: 100000, filter: h => h.title === title && h.source === 'agent' })
+      const scope = queryScope !== undefined ? queryScope : slsScope
+      const same = this.records.list('history', { ref: datasourceId, limit: 100000, filter: h => h.title === title && h.source === 'agent' &&
+        (scope === undefined || isDeepStrictEqual(h.queryScope ?? h.slsScope ?? null, scope)) })
       for (const h of same) { this.records.delete('history', h.id); deleted++ }
     }
     if (!deleted) throw new UserError('nl2sql/not-found', '历史记录不存在或已删除')
@@ -193,12 +211,23 @@ export const methods = {
 
   reportPrompt(report, ds) {
     const dash = (report.dashboardId && this.state.dashboards.find(d => d.id === report.dashboardId)) || this.currentDashboardObj()
-    const scope = report.scope === 'dashboard'
-      ? `请依次执行「数据问答」看板「${dash.name}」中属于该数据源的全部图表对应的查询（SQL 见下），用 nl2sql_query 重新查询并生成图表：\n${dash.widgets.filter(w => w.datasourceId === ds.id).map((w, i) => `${i + 1}. ${w.title}\n${w.sql}`).join('\n\n') || '（看板暂无该数据源的图表，请根据下面的分析要求自行选择指标）'}`
-      : `分析要求：${report.question}`
+    const target = report.queryScope ?? report.slsScope
+    const selected = target ? this.scopedDatasource(ds, target) : ds
+    const fixedParams = scope => JSON.stringify(ds.type === 'sls' ? scope : { queryScope: scope })
+    let scope = `分析要求：${report.question}`
+    if (report.scope === 'dashboard') {
+      const widgets = dash.widgets.filter(w => w.datasourceId === ds.id && (!target || this.matchesScope(selected, w)))
+      if (target && !widgets.length) throw new UserError('nl2sql/invalid', '看板中没有该查询范围的固定图表')
+      const queries = widgets.map((w, i) => {
+        const params = target ? `\nnl2sql_query 固定参数：${fixedParams(this.resolveQueryScope(ds, w.queryScope ?? w.slsScope))}` : ''
+        return `${i + 1}. ${w.title}${params}\n${w.sql}`
+      })
+      scope = `请用 nl2sql_query 依次重新执行「数据问答」看板「${dash.name}」中以下查询并生成图表：\n${queries.join('\n\n') || '（看板暂无该数据源的图表，请根据下面的分析要求自行选择指标）'}`
+    }
     return [
       `[数据问答定时报告] ${report.title}`,
       `先调用 nl2sql_datasource action=use datasource=${ds.id}（${ds.name}）绑定数据源，然后完成以下分析。`,
+      target ? `再调用 ${ds.type === 'sls' ? 'nl2sql_sls' : 'nl2sql_scope'} action=use，传入以下顶层参数：${fixedParams(target)}。nl2sql_query 和 nl2sql_schema 必须传入相同参数，图表单独指定的时间范围优先。仅允许使用上述查询范围，绑定或查询失败时停止并报告原因，不要回退到默认范围。` : '',
       scope,
       report.instructions ? `补充要求：${report.instructions}` : '',
       report.channelId && this.state.channels.some(c => c.id === report.channelId) ? `完成后调用 nl2sql_send，channel=${report.channelId}（${this.state.channels.find(c => c.id === report.channelId).name}），title="${report.title}"，text 为你的报告摘要（Markdown），resultIds 为本次关键查询的 resultId（最多 6 个）。` : '',
@@ -226,10 +255,15 @@ export const methods = {
     const ds = this.requireDatasource(input.datasourceId)
     const schedule = this.scheduleService()
     const existing = input.id ? this.state.reports.find(r => r.id === input.id) : undefined
+    // Legacy report editors clone a saved definition and replace only slsScope.
+    const explicit = ds.type === 'sls' && input.slsScope && !isDeepStrictEqual(input.slsScope, existing?.slsScope)
+      ? input.slsScope : input.queryScope ?? input.slsScope
+    const scope = explicit ?? (existing?.datasourceId === ds.id ? existing.queryScope ?? existing.slsScope : undefined)
     const report = {
       id: existing?.id ?? newId('rp'),
       title: requireText(input.title, 'title', 80),
       datasourceId: ds.id,
+      ...this.scopeFields(this.scopedDatasource(ds, scope)),
       scope: input.scope === 'dashboard' ? 'dashboard' : 'question',
       question: input.scope === 'dashboard' ? String(input.question ?? '') : requireText(input.question, 'question', 2000),
       instructions: String(input.instructions ?? '').slice(0, 1000),
@@ -297,21 +331,23 @@ export const methods = {
   // --------------------------------------------------------- auto overview
 
   /** Build overview widgets for one table from its column roles; runs each query and returns results. */
-  async tableOverview({ datasourceId, table, pin = false, actor, sessionId, source = 'ui' }) {
-    const ds = this.requireDatasource(datasourceId)
+  async tableOverview({ datasourceId, table, pin = false, actor, sessionId, source = 'ui', queryScope, slsScope }) {
+    const base = this.requireDatasource(datasourceId)
     // Agent / bot callers run as their actor: scope, row-level rules, viewer limits and audit attribution apply.
     actor ??= sessionId ? this.actorFor(sessionId) : undefined
-    if (actor) this.assertAccess(actor, ds)
+    if (actor) this.assertAccess(actor, base)
+    const ds = this.scopedDatasource(base, queryScope ?? slsScope, sessionId, actor)
+    const fixed = this.scopeFields(ds)
     const schema = await this.visibleSchema(ds)
     const t = schema.tables.find(x => x.name === table)
     if (!t) throw new UserError('nl2sql/unknown-table', `表不存在或无权访问：${table}`)
-    const plans = overviewPlans(ds.type ?? 'mysql', t, this.knowledgeFor(ds.id), ds.lookbackMinutes)
+    const plans = overviewPlans(ds.type ?? 'mysql', t, this.knowledgeFor(ds.id, ds), ds.lookbackMinutes)
     const results = []
     for (const plan of plans) {
       try {
-        const r = await this.runQuery({ sql: plan.sql, datasourceId: ds.id, sessionId, actor, title: plan.title, chart: plan.chart, source, confirmScan: true })
+        const r = await this.runQuery({ sql: plan.sql, datasourceId: ds.id, ...fixed, sessionId, actor, title: plan.title, chart: plan.chart, source, confirmScan: true })
         results.push(r)
-        if (pin) await this.pinWidget({ title: plan.title, sql: plan.sql, datasourceId: ds.id, chart: r.chart, width: plan.width })
+        if (pin) await this.pinWidget({ title: plan.title, sql: plan.sql, datasourceId: ds.id, ...fixed, chart: r.chart, width: plan.width })
       } catch (error) {
         results.push({ title: plan.title, sql: plan.sql, error: error.message })
       }
@@ -329,7 +365,8 @@ export const methods = {
       const ds = this.findDatasource(w.datasourceId)
       if (!ds) continue
       let schema
-      try { schema = await this.visibleSchema(ds) } catch { continue }
+      if (ds.type === 'sls' && !w.queryScope && !w.slsScope) continue
+      try { schema = await this.visibleSchema(this.scopedDatasource(ds, w.queryScope ?? w.slsScope)) } catch { continue }
       const refs = referencedTables(w.sql, schema.tables, { dialect: ds.type ?? 'mysql' })
       for (const t of schema.tables.filter(x => refs.includes(x.name))) {
         for (const c of t.columns) {

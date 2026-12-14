@@ -6,6 +6,7 @@
     //   results, run now, settings (channels, thresholds, schedule).
     // - toolViews: conversation view of the nl2sql_freshness agent tool.
 
+    const fqScopeKey = (id, scope) => JSON.stringify([id, scope?.database, scope?.schema, scope?.indices, scope?.timeField, scope?.table, scope?.project, scope?.logstore, scope?.lookbackMinutes])
     /** Shared freshness cache: key → { at, promise, value }; bumping `rev` re-renders subscribers. */
     const fqCache = (() => {
       let rev = 0
@@ -13,19 +14,21 @@
       const subs = new Set()
       const TTL = 5 * 60000
       return {
-        get(datasourceId, sql) {
-          const key = `${datasourceId}\u0000${sql ?? ''}`
+        get(datasourceId, sql, scope) {
+          const key = `${fqScopeKey(datasourceId, scope)}\u0000${sql ?? ''}`
           const hit = map.get(key)
           if (hit && Date.now() - hit.at < TTL) return hit.promise
-          const promise = call('freshnessFor', { datasourceId, panel: true, ...(sql ? { sql } : {}) })
+          const promise = call('freshnessFor', { datasourceId, ...scopeFields(scope), panel: true, ...(sql ? { sql } : {}) })
           map.set(key, { at: Date.now(), promise })
-          promise.catch(() => map.delete(key))
+          if (map.size > 500) map.delete(map.keys().next().value)
+          promise.catch(() => { if (map.get(key)?.promise === promise) map.delete(key) })
           return promise
         },
-        async refresh(datasourceId) {
-          const v = await call('freshnessFor', { datasourceId, refresh: true, panel: true })
-          for (const k of [...map.keys()]) if (k.startsWith(`${datasourceId}\u0000`)) map.delete(k)
-          map.set(`${datasourceId}\u0000`, { at: Date.now(), promise: Promise.resolve(v) })
+        async refresh(datasourceId, scope) {
+          const v = await call('freshnessFor', { datasourceId, ...scopeFields(scope), refresh: true, panel: true })
+          const prefix = `${fqScopeKey(datasourceId, scope)}\u0000`
+          for (const k of [...map.keys()]) if (k.startsWith(prefix)) map.delete(k)
+          map.set(prefix, { at: Date.now(), promise: Promise.resolve(v) })
           rev++
           for (const f of subs) f()
           return v
@@ -73,13 +76,9 @@
       const rev = useFqRev()
       const dsId = result?.datasourceId
       const sql = result?.sql
-      const [view, setView] = useState(null)
-      useEffect(() => {
-        if (!dsId || !sql || result?.error) return
-        let alive = true
-        fqCache.get(dsId, sql).then(v => alive && setView(v), () => {})
-        return () => { alive = false }
-      }, [dsId, sql, rev])
+      const scope = recordScope(result)
+      const { value: view } = useAsync(() => dsId && sql && !result?.error ? fqCache.get(dsId, sql, scope) : null,
+        [fqScopeKey(dsId, scope), sql, Boolean(result?.error), rev])
       if (view?.disabled) return null
       const stale = (view?.tables ?? []).filter(x => x.stale)
       if (!stale.length) return null
@@ -97,17 +96,12 @@
     }
 
     function FreshnessSchemaPanel({ t, ds }) {
+      const scope = recordScope(ds) ?? (ds && scopeDefaults(ds))
       const rev = useFqRev()
-      const [state, setState] = useState({ loading: true })
       const [open, setOpen] = useState(null)
       const [busy, setBusy] = useState(false)
-      useEffect(() => {
-        if (!ds?.id) return
-        let alive = true
-        setState(s => ({ ...s, loading: true }))
-        fqCache.get(ds.id).then(v => alive && setState({ value: v }), e => alive && setState({ error: e }))
-        return () => { alive = false }
-      }, [ds?.id, rev])
+      const state = useAsync(() => ds?.id ? fqCache.get(ds.id, undefined, scope) : null,
+        [fqScopeKey(ds?.id, scope), rev])
       const v = state.value
       if (!ds || state.error || !v || v.disabled || !v.tables?.length) return null
       const stale = v.tables.filter(x => x.stale).length
@@ -115,7 +109,7 @@
       const expanded = open ?? stale > 0
       const refresh = async () => {
         setBusy(true)
-        try { await fqCache.refresh(ds.id) } catch (e) { notifyError(e) }
+        try { await fqCache.refresh(ds.id, scope) } catch (e) { notifyError(e) }
         setBusy(false)
       }
       return h('div', { className: 'n2s-fq-panel' },
@@ -145,7 +139,8 @@
         if (!settled) return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-spin n2s-muted' }), h('span', { className: 'n2s-muted' }, t('fq.running'))))
         if (block.isError || !f) return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-notice err' }, block.content?.map(c => (c.type === 'text' ? c.text : '')).join('\n') || t('fq.failed')))
         return h('div', { className: 'n2s-toolcard' },
-          h('div', { className: 'n2s-row', style: { marginBottom: 6 } }, h('span', { style: { fontWeight: 500 } }, t('fq.title')), f.datasource && h('span', { className: 'n2s-badge' }, f.datasource)),
+          h('div', { className: 'n2s-row', style: { marginBottom: 6 } }, h('span', { style: { fontWeight: 500 } }, t('fq.title')), f.datasource && h('span', { className: 'n2s-badge' }, f.datasource),
+            scopePath(recordScope(f)) && h('span', { className: 'n2s-muted n2s-small' }, scopeSummary(t, recordScope(f)))),
           (f.warnings ?? []).map((w, i) => h('div', { key: i, className: 'n2s-fq-bar' }, w)),
           h('div', { className: 'n2s-fq-list' }, (f.tables ?? []).map(x => h('div', { key: x.table, className: 'n2s-fq-item' },
             h(FqDot, { status: x.status ?? 'unknown' }),

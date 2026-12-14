@@ -14,6 +14,11 @@
       const update = async (patch) => { try { await call('updateWidget', { id: widget.id, ...patch }) } catch (e) { notifyError(e) } onChanged() }
       const ago = state.at ? new Date(state.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
       const widgetResult = useMemo(() => (state.result ? { ...state.result, title: '' } : null), [state.result])
+      const queryScope = recordScope(widget) ?? recordScope(state.result)
+      const changeScope = async next => {
+        await call('updateWidget', { id: widget.id, ...scopeFields(next) })
+        onChanged()
+      }
       const width = WIDGET_WIDTHS.includes(widget.width) ? widget.width : 'half'
       return h('div', {
         className: `n2s-widget w-${width}${drag.dragging ? ' dragging' : ''}${drag.over ? ` drop-${drag.over}` : ''}`,
@@ -42,6 +47,8 @@
               { divider: true },
               { label: t('dash.remove'), icon: Icon.trash(14), danger: true, onClick: onRemove },
             ] }))),
+        source?.type ? h('div', { className: 'n2s-row' }, h(QueryScopePicker, { t, ds: source, scope: queryScope, onApply: changeScope }))
+          : queryScope && h('div', { className: 'n2s-small n2s-muted n2s-ellipsis', title: scopeSummary(t, queryScope) }, scopeSummary(t, queryScope)),
         state.error && h('div', { className: 'n2s-notice err' }, state.error, ' ', h('button', { type: 'button', className: 'n2s-link', onClick: () => setLocal(x => x + 1) }, t('dash.retry'))),
         !state.result && state.busy && h('div', { className: 'n2s-skel', style: { height: 220 } }),
         state.result && h(ResultView, { result: widgetResult, t, compact: true, embedded: true, onPinned: HIDDEN_PIN }))
@@ -79,7 +86,12 @@
       // Adopt the saved filters only once they belong to the current board (avoid showing the previous board's filters).
       useEffect(() => { if (!saved.loading && saved.value) { setFilters(saved.value); setFiltersFor(boardId) } }, [saved.value, saved.loading, boardId])
       const filtersReady = filters !== null && filtersFor === boardId
-      const [sendingDash, setSendingDash] = useState(false)
+      const [sendingDash, setSendingDash] = useState(null)
+      const shareDashboard = () => setSendingDash({
+        title: t('im.dashboardTitle'), dashboard: true, dashboardId: boards.value?.current,
+        // The server runs the first ten widgets, including other sources hidden by the view filter.
+        captions: serverWidgets.slice(0, 10).map(w => shareCaption(t, { ...w, datasourceName: dsById.get(w.datasourceId)?.name })),
+      })
       // Saves are serialized so an older save can never land after a newer one.
       const saveChain = useRef(Promise.resolve())
       const changeFilters = (next) => {
@@ -163,15 +175,15 @@
             h(Dropdown, { label: t('dash.auto'), trigger: { className: 'n2s-btn small ghost', content: h(React.Fragment, null, Icon.refresh(13), h('span', { className: 'n2s-hide-narrow' }, auto ? fmt(t, 'dash.autoEvery', { min: auto / 60 }) : t('dash.autoShort')), Icon.chev(10)) },
               items: [0, 60, 300, 900].map(v => ({ label: v === 0 ? t('dash.autoOff') : fmt(t, 'dash.autoEvery', { min: v / 60 }), checked: auto === v, onClick: () => setAuto(v) })) }),
             h('button', { type: 'button', className: 'n2s-btn small', onClick: () => setTick(x => x + 1) }, t('dash.refresh')),
-            h('button', { type: 'button', className: 'n2s-btn small primary', onClick: () => setSendingDash(true) }, Icon.send(13), h('span', { className: 'n2s-hide-narrow' }, t('im.shareDashboard'))))),
+            h('button', { type: 'button', className: 'n2s-btn small primary', disabled: boards.loading || list.loading, onClick: shareDashboard }, Icon.send(13), h('span', { className: 'n2s-hide-narrow' }, t('im.shareDashboard'))))),
         widgets.length > 0 && filtersReady && h(FilterBar, { key: `f:${boardId ?? 'b'}`, t, filters, onChange: changeFilters }),
-        sendingDash && h(SendDialog, { t, initial: { title: t('im.dashboardTitle'), dashboard: true }, onClose: () => setSendingDash(false) }),
+        sendingDash && h(SendDialog, { t, initial: sendingDash, onClose: () => setSendingDash(null) }),
         list.error && h('div', { className: 'n2s-notice err' }, list.error.message),
         !list.loading && widgets.length === 0 && hiddenByScope > 0 && h('div', { className: 'n2s-empty' }, h('h3', null, fmt(t, 'dash.scopeEmpty', { name: ds?.name ?? '' })), h('div', null, fmt(t, 'dash.scopeEmptyHint', { n: hiddenByScope })), h('button', { type: 'button', className: 'n2s-btn', onClick: () => setScope('all') }, t('dash.scopeAll'))),
         !list.loading && allWidgets.length === 0 && h('div', { className: 'n2s-empty' }, h('h3', null, t('dash.empty')), h('div', null, t('dash.emptyHint')), h('button', { type: 'button', className: 'n2s-btn', onClick: () => fbCtx.navigate?.({ tab: 'ask' }) }, t('dash.goAsk'))),
         widgets.length > 1 && h('div', { className: 'n2s-faint n2s-small n2s-hide-narrow', style: { margin: '-4px 0 8px' } }, t('dash.dragTip')),
         filtersReady && !list.loading && h('div', { className: `n2s-dash${dragId ? ' is-dragging' : ''}`, key: `d:${boardId ?? 'b'}` }, widgets.map((w, i) => h(DashboardWidget, {
-          key: w.id, t, widget: w, tick, first: i === 0, last: i === widgets.length - 1, filters: filters ?? [], filterCount: (filters ?? []).filter(f => f.kind !== 'in' || f.values.length > 0).length,
+          key: JSON.stringify([w.id, w.datasourceId, recordScope(w)]), t, widget: w, tick, first: i === 0, last: i === widgets.length - 1, filters: filters ?? [], filterCount: (filters ?? []).filter(f => f.kind !== 'in' || f.values.length > 0).length,
           onChanged: () => list.reload(), onLoaded, drag: dragProps(w), source: dsById.get(w.datasourceId), showSource,
           onMove: (delta) => move(w, delta),
           onRemove: async () => { if (!await confirmDialog({ title: fmt(t, 'dash.removeConfirm', { title: w.title }), danger: true })) return; try { await call('unpinWidget', { id: w.id }); notify(t('dash.removed'), 'ok') } catch (e) { notifyError(e) } list.reload() },

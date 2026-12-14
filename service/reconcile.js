@@ -314,25 +314,33 @@ export const methods = {
     const spec = normalizeSpec({ keys, compare, options })
     actor ??= this.actorFor(sessionId)
     if (!left?.sql || !right?.sql) throw new UserError('nl2sql/invalid', '两侧都需要填写 SQL')
-    const lds = this.datasourceForSession(sessionId, left.datasourceId ?? left.datasource)
-    const rds = this.datasourceForSession(sessionId, right.datasourceId ?? right.datasource)
+    const resolve = side => this.scopedDatasource(this.datasourceForSession(sessionId, side.datasourceId ?? side.datasource), side.queryScope ?? side.slsScope, sessionId, actor)
+    const lds = resolve(left)
+    const rds = resolve(right)
     this.assertAccess(actor, lds)
     this.assertAccess(actor, rds)
-    const name = String(title ?? '').trim().slice(0, 80) || `${lds.name} ↔ ${rds.name}`
+    const origin = ds => {
+      const scope = this.queryScopeOf(ds)
+      const label = this.scopeLabel(scope)
+      if (!label || (ds.type !== 'sls' && lds.id !== rds.id && this.matchesScope(this.requireDatasource(ds.id), { queryScope: scope }))) return ds.name
+      return `${ds.name} (${label})`
+    }
+    const name = String(title ?? '').trim().slice(0, 80) || `${origin(lds)} ↔ ${origin(rds)}`
     const started = Date.now()
     const run = async (ds, sql, side) => {
       try {
-        return await this.runQuery({ sql, datasourceId: ds.id, sessionId, actor, title: `对账 · ${name} · ${side}`, source, confirmScan: true, maxRows: SIDE_ROW_CAP, chart: { type: 'table' } })
+        return await this.runQuery({ sql, datasourceId: ds.id, ...this.scopeFields(ds), sessionId, actor, title: `对账 · ${name} · ${side}`, source, confirmScan: true, maxRows: SIDE_ROW_CAP, chart: { type: 'table' } })
       } catch (error) {
-        throw new UserError(error.code ?? 'nl2sql/error', `${side}（${ds.name}）查询失败：${error.message}`)
+        throw new UserError(error.code ?? 'nl2sql/error', `${side}（${origin(ds)}）查询失败：${error.message}`)
       }
     }
     const [lr, rr] = await Promise.all([run(lds, left.sql, '左侧'), run(rds, right.sql, '右侧')])
-    const sameName = lds.name === rds.name
-    const leftName = sameName ? '左侧' : lds.name
-    const rightName = sameName ? '右侧' : rds.name
+    const sameName = origin(lds) === origin(rds)
+    const leftName = sameName ? '左侧' : origin(lds)
+    const rightName = sameName ? '右侧' : origin(rds)
     const cmp = compareResults(lr, rr, spec, { leftName, rightName })
-    const base = { datasourceId: lds.id, datasourceName: `${lds.name} ↔ ${rds.name}`, sql: `-- 左侧（${lds.name}）\n${lr.sql}\n\n-- 右侧（${rds.name}）\n${rr.sql}`, elapsedMs: Date.now() - started, chart: { type: 'table' }, reconcile: true }
+    const base = { datasourceId: lds.id, datasourceName: `${origin(lds)} ↔ ${origin(rds)}`, sql: `-- 左侧（${origin(lds)}）\n${lr.sql}\n\n-- 右侧（${origin(rds)}）\n${rr.sql}`, elapsedMs: Date.now() - started, chart: { type: 'table' }, reconcile: true,
+      reconcileSources: [lr, rr].map(({ datasourceId, filters, rowRulesSig }, i) => ({ datasourceId, ...this.scopeFields(i === 0 ? lds : rds), filters: filters?.map(f => ({ rowPolicy: f.rowPolicy })), rowRulesSig })) }
     const make = (key, label) => {
       const t = cmp.tables[key]
       const r = { ...base, resultId: newId('r'), title: `${name} · ${label}`, columns: t.columns, rows: t.rows, rowCount: t.rowCount, truncated: t.truncated, suggestedChart: { type: 'table' }, createdAt: Date.now(), reconcilePart: key }
@@ -349,8 +357,8 @@ export const methods = {
       title: name,
       at: started,
       elapsedMs: Date.now() - started,
-      left: { datasourceId: lds.id, datasourceName: lds.name, resultId: lr.resultId, rows: lr.rowCount, truncated: lr.truncated, label: leftName },
-      right: { datasourceId: rds.id, datasourceName: rds.name, resultId: rr.resultId, rows: rr.rowCount, truncated: rr.truncated, label: rightName },
+      left: { datasourceId: lds.id, datasourceName: lds.name, ...this.scopeFields(lds), resultId: lr.resultId, rows: lr.rowCount, truncated: lr.truncated, label: leftName },
+      right: { datasourceId: rds.id, datasourceName: rds.name, ...this.scopeFields(rds), resultId: rr.resultId, rows: rr.rowCount, truncated: rr.truncated, label: rightName },
       keys: spec.keys,
       compare: spec.compare,
       options: spec.options,
@@ -384,7 +392,8 @@ export const methods = {
       const ds = this.requireDatasource(inp?.datasourceId ?? inp?.datasource ?? cur?.datasourceId)
       const sql = requireText(inp?.sql ?? cur?.sql, `${label} SQL`, 20000)
       admitSql(sql, { dialect: ds.type ?? 'mysql' })
-      return { datasourceId: ds.id, sql }
+      const scope = inp?.queryScope ?? inp?.slsScope ?? (cur?.datasourceId === ds.id ? cur.queryScope ?? cur.slsScope : undefined)
+      return { datasourceId: ds.id, sql, ...this.scopeFields(this.scopedDatasource(ds, scope)) }
     }
     r.left = side(input.left, r.left, '左侧')
     r.right = side(input.right, r.right, '右侧')
@@ -490,6 +499,7 @@ const SIDE_PARAM = (helpers, label) => ({
   description: `${label} query.`,
   properties: {
     datasource: { ...helpers.DATASOURCE_PARAM, description: 'Data source id or name for this side. Omit to use the one bound to this session.' },
+    ...helpers.SCOPE_PARAMS,
     sql: { type: 'string', description: 'One read-only SQL statement in that data source\'s dialect. Return the key columns and the columns to compare; aggregate to the reconciliation grain (e.g. per day / per order) rather than raw rows when possible.' },
   },
   required: ['sql'],
@@ -527,8 +537,8 @@ function registerTool(ctx, service, helpers) {
         const actor = service.actorFor(sessionId)
         service.assertCanWriteSql(actor, '自由编写对账 SQL')
         const out = await service.reconcile({
-          left: { datasourceId: args.left?.datasource, sql: args.left?.sql },
-          right: { datasourceId: args.right?.datasource, sql: args.right?.sql },
+          left: { datasourceId: args.left?.datasource, sql: args.left?.sql, queryScope: helpers.scopeOverride(args.left) },
+          right: { datasourceId: args.right?.datasource, sql: args.right?.sql, queryScope: helpers.scopeOverride(args.right) },
           keys: args.keys, compare: args.compare ?? [], options: args.options, title: args.title, actor, sessionId, source: 'agent',
         })
         // Detail rows reach the model only when both data sources allow rows.

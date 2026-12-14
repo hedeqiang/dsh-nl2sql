@@ -8,7 +8,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_SETTINGS, RECORD_LIMITS, UserError, newId, pick, slsAnalytics } from './shared.js'
-import { widgetWidth } from './dashboards.js'
+import { savedScope, widgetWidth } from './dashboards.js'
 import { kindOf } from '../channels/index.js'
 import { findIdentityClash, normalizeIdentities, normalizeUserRecord } from './access.js'
 import { migrateChannelRecord } from './channels.js'
@@ -20,7 +20,7 @@ const SECTIONS = ['settings', 'datasources', 'knowledge', 'dashboards', 'alerts'
 /** Datasource fields carried by a config export (never secrets). */
 const DS_FIELDS = ['id', 'name', 'type', 'host', 'port', 'database', 'user', 'charset', 'timezone', 'ssl', 'schemas', 'logstore', 'lookbackMinutes', 'description', 'privacy', 'policy']
 const ALERT_RUNTIME = ['state', 'lastCheckedAt', 'lastValue', 'lastResultId', 'lastFiredAt', 'lastError']
-const REPORT_FIELDS = ['id', 'title', 'scope', 'question', 'instructions', 'period', 'time', 'weekdays', 'timeZone', 'target']
+const REPORT_FIELDS = ['id', 'title', 'scope', 'queryScope', 'slsScope', 'question', 'instructions', 'period', 'time', 'weekdays', 'timeZone', 'target']
 const CHANNEL_FIELDS = ['id', 'name', 'type', 'platform', 'domain', 'appId', 'receiveIdType', 'receiveId', 'description', 'isDefault', 'chartMode', 'config', 'bot']
 
 async function fileBytes(file) {
@@ -160,17 +160,22 @@ export const methods = {
    * schema templates; `offset` pages through it ("换一批", wrapping around).
    * `recent` lists the latest distinct agent questions (paged by `recentLimit`).
    */
-  async askSuggestions({ datasourceId, locale = 'zh', offset = 0, pageSize = ASK_PAGE, recentLimit = 8 } = {}) {
+  async askSuggestions({ datasourceId, queryScope, slsScope, locale = 'zh', offset = 0, pageSize = ASK_PAGE, recentLimit = 8 } = {}) {
     const lang = locale === 'en' ? 'en' : 'zh'
-    const ds = this.requireDatasource(datasourceId ?? this.state.current)
-    const k = this.knowledgeFor(ds.id)
+    const base = this.requireDatasource(datasourceId ?? this.state.current)
+    const scope = queryScope ?? slsScope
+    // Unbound connections still show recent questions before the user chooses a resource.
+    const ready = base.type === 'sls' ? (scope ? scope.project && scope.logstore : base.database && base.logstore)
+      : ['mysql', 'postgres'].includes(base.type) ? (scope?.database ?? base.database) : true
+    const ds = scope && ready ? this.scopedDatasource(base, scope) : base
+    const k = ready ? this.knowledgeFor(ds.id, ds) : { metrics: [], examples: [] }
     const pool = []
     const add = (q) => { const s = String(q ?? '').trim(); if (s && !pool.includes(s)) pool.push(s) }
     const metricQs = metricExamples(k.metrics, lang)
-    const liked = this.records.list('feedback', { ref: ds.id, limit: 200, filter: f => f.rating === 'up' && Boolean(f.question?.trim()) }).map(f => f.question.trim())
+    const liked = ready ? this.records.list('feedback', { ref: ds.id, limit: 200, filter: f => f.rating === 'up' && Boolean(f.question?.trim()) && this.matchesScope(ds, f) }).map(f => f.question.trim()) : []
     const verified = [...k.examples].reverse().map(e => e.question)
     let schema
-    if (ds.schemaAnalyzedAt || this.schemas.has(ds.id)) { try { schema = await this.visibleSchema(ds) } catch {} }
+    if (ready && (this.schemas.has(this.schemaKey(ds)) || (ds.schemaAnalyzedAt && ds.id === this.schemaKey(ds)))) { try { schema = await this.visibleSchema(ds) } catch {} }
     const schemaQs = ds.type === 'sls' ? slsExamples(schema, ds.lookbackMinutes ?? 60, lang) : schemaExamples(schema, lang)
     // Interleave sources so every page is a mix: metric, liked, verified, schema, schema …
     const sources = [metricQs, liked, lang === 'zh' ? verified : [], schemaQs]
@@ -188,10 +193,11 @@ export const methods = {
     const cap = Math.max(1, Math.min(50, Math.floor(Number(recentLimit) || 8)))
     this.records.list('history', { ref: ds.id, limit: cap + 1, filter: h => {
       if (h.source !== 'agent' || !h.title) return false
-      if (seen.has(h.title)) return false
-      seen.add(h.title)
+      const key = JSON.stringify([h.title, h.queryScope ?? h.slsScope])
+      if (seen.has(key)) return false
+      seen.add(key)
       return true
-    } }).forEach(h => recent.push({ id: h.id, at: h.at, question: h.title, sessionId: h.sessionId ?? null, resultId: h.resultId ?? null, sql: h.sql, status: h.status ?? 'ok' }))
+    } }).forEach(h => recent.push({ id: h.id, at: h.at, question: h.title, sessionId: h.sessionId ?? null, resultId: h.resultId ?? null, sql: h.sql, status: h.status ?? 'ok', ...savedScope(h) }))
     return {
       datasourceId: ds.id, locale: lang, tableCount: schema ? schema.tables.length : null,
       examples, total, offset: start, nextOffset: total ? (start + size) % total : 0, pageSize: size,
@@ -238,6 +244,8 @@ export const methods = {
       settings,
       datasources: this.state.datasources.map(ds => ({
         ...structuredClone(pick(ds, DS_FIELDS)),
+        ...(ds.scopeBoundary ? { scopeBoundary: pick(ds.scopeBoundary, ['database', 'schemas', 'logstore']) } : {}),
+        ...(ds.scopeGrants ? { scopeGrants: [...ds.scopeGrants] } : {}),
         type: ds.type ?? 'mysql',
         hasPassword: Boolean(ds.hasPassword),
         hasApiKey: Boolean(ds.hasApiKey),
@@ -248,7 +256,7 @@ export const methods = {
       knowledge: this.exportKnowledge({}).datasources,
       dashboards: this.state.dashboards.map(d => ({
         id: d.id, name: d.name, description: d.description ?? '', filters: structuredClone(d.filters ?? []),
-        widgets: d.widgets.map(w => ({ ...structuredClone(pick(w, ['id', 'title', 'sql', 'chart', 'width'])), datasourceName: dsName(w.datasourceId) })),
+        widgets: d.widgets.map(w => ({ ...structuredClone(pick(w, ['id', 'title', 'sql', 'chart', 'width', 'queryScope', 'slsScope'])), datasourceName: dsName(w.datasourceId) })),
       })),
       alerts: (this.state.alerts ?? []).map(a => {
         const out = structuredClone(a)
@@ -321,13 +329,25 @@ export const methods = {
               const i = this.state.datasources.findIndex(d => d.id === existing.id)
               this.state.datasources[i] = ds
               await this.closeDriver(ds.id)
-              this.schemas.delete(ds.id)
+              this.clearQueryCaches(ds.id, true)
             }
             dsMap.set(name, existing.id)
             r.update++
           } else {
             const clash = src.id && this.state.datasources.some(d => d.id === src.id)
             const base = this.normalizeDatasourceInput(input, undefined, { checkName: false })
+            // Only a newly created connection takes grants from an export. Merging
+            // into an existing connection must not expand its authorization boundary.
+            if (src.scopeBoundary !== undefined) {
+              const { database, schemas = '' } = src.scopeBoundary ?? {}
+              if (typeof database !== 'string' || database.length > 255 || typeof schemas !== 'string' || schemas.length > 500 || /[\x00-\x1f]/.test(database + schemas) || (base.type === 'elasticsearch' && !database.trim())) throw new UserError('nl2sql/invalid', '数据源授权边界无效')
+              base.scopeBoundary = { database, schemas, ...(base.type === 'sls' ? { logstore: String(src.scopeBoundary.logstore ?? base.logstore) } : {}) }
+            }
+            if (src.scopeGrants !== undefined) {
+              const grants = src.scopeGrants
+              if (!Array.isArray(grants) || grants.length > 2000 || grants.some(g => typeof g !== 'string' || !g.trim() || g.length > 255 || /[\x00-\x1f*?,]/.test(g))) throw new UserError('nl2sql/invalid', '额外查询范围无效')
+              base.scopeGrants = [...new Set(grants.map(g => g.trim()))]
+            }
             if (src.id && !clash && /^ds-[\w-]+$/.test(src.id)) {
               base.id = src.id
               if (base.type === 'sqlite') base.file = join(this.dir, 'files', `${base.id}.sqlite`)
@@ -354,6 +374,16 @@ export const methods = {
     const resolveDs = (name) => {
       if (!name) return undefined
       return dsMap.get(name) ?? dsByName.get(name)
+    }
+    const importedScope = (section, name, dsId, source) => {
+      if (!apply) return {}
+      try {
+        const ds = this.scopedDatasource(this.requireDatasource(dsId), source.queryScope ?? source.slsScope)
+        return this.scopeFields(ds)
+      } catch (error) {
+        warn(section, `「${name}」查询范围无效，已跳过：${error.message}`)
+        return null
+      }
     }
 
     // ---- channels: name → id
@@ -432,7 +462,9 @@ export const methods = {
         for (const w of src.widgets ?? []) {
           const dsId = resolveDs(w?.datasourceName)
           if (!dsId || typeof w.sql !== 'string' || !w.sql.trim()) { warn('dashboards', `看板「${name}」的组件「${w?.title ?? '?'}」引用的数据源「${w?.datasourceName ?? '?'}」不存在，已跳过`); continue }
-          widgets.push({ id: newId('w'), title: String(w.title || 'Untitled').slice(0, 120), sql: w.sql, datasourceId: dsId, chart: w.chart ?? { type: 'table' }, width: widgetWidth(w.width), createdAt: Date.now() })
+          const fields = importedScope('dashboards', w.title || name, dsId, w)
+          if (!fields) continue
+          widgets.push({ id: newId('w'), title: String(w.title || 'Untitled').slice(0, 120), sql: w.sql, datasourceId: dsId, ...fields, chart: w.chart ?? { type: 'table' }, width: widgetWidth(w.width), createdAt: Date.now() })
         }
         r.widgets += widgets.length
         const existing = next.find(d => d.name === name)
@@ -465,10 +497,12 @@ export const methods = {
         const name = String(src?.name ?? '').trim().slice(0, 60)
         const dsId = resolveDs(src?.datasourceName)
         if (!name || !dsId) { r.skipped++; warn('alerts', `告警「${name || '?'}」引用的数据源「${src?.datasourceName ?? '?'}」不存在，已跳过`); continue }
+        const fields = importedScope('alerts', name, dsId, src)
+        if (!fields) { r.skipped++; continue }
         const def = structuredClone(src)
-        for (const k of [...ALERT_RUNTIME, 'datasourceName', 'channelName', 'id']) delete def[k]
+        for (const k of [...ALERT_RUNTIME, 'datasourceName', 'channelName', 'id', 'queryScope', 'slsScope']) delete def[k]
         const existing = next.find(a => a.name === name)
-        const a = { ...def, name, datasourceId: dsId, channelId: resolveCh(src.channelName), state: 'ok', updatedAt: Date.now() }
+        const a = { ...def, ...fields, name, datasourceId: dsId, channelId: resolveCh(src.channelName), state: 'ok', updatedAt: Date.now() }
         if (src.channelName && !a.channelId) warn('alerts', `告警「${name}」的推送渠道「${src.channelName}」不存在，已清空`)
         if (existing) { next[next.indexOf(existing)] = { ...a, id: existing.id, createdAt: existing.createdAt }; r.update++ }
         else {
@@ -492,7 +526,9 @@ export const methods = {
         const dsId = resolveDs(src?.datasourceName)
         if (!title || !dsId) { r.skipped++; warn('reports', `报告「${title || '?'}」引用的数据源「${src?.datasourceName ?? '?'}」不存在，已跳过`); continue }
         const existing = this.state.reports.find(x => x.title === title)
-        const input = { ...pick(src, REPORT_FIELDS.filter(k => k !== 'id')), title, datasourceId: dsId, channelId: resolveCh(src.channelName) ?? undefined, dashboardId: src.dashboardName ? dbMap.get(src.dashboardName) : undefined }
+        const fields = importedScope('reports', title, dsId, src)
+        if (!fields) { r.skipped++; continue }
+        const input = { ...pick(src, REPORT_FIELDS.filter(k => !['id', 'queryScope', 'slsScope'].includes(k))), ...fields, title, datasourceId: dsId, channelId: resolveCh(src.channelName) ?? undefined, dashboardId: src.dashboardName ? dbMap.get(src.dashboardName) : undefined }
         if (existing && mode === 'merge') r.update++; else r.add++
         if (!apply) { if (!schedule) paused++; continue }
         if (schedule && this.findDatasource(dsId)) {
@@ -506,7 +542,7 @@ export const methods = {
         // No schedule service: keep the definition, paused, until the report is saved again.
         const rp = {
           id: existing && mode === 'merge' ? existing.id : newId('rp'),
-          title: title.slice(0, 80), datasourceId: dsId,
+          title: title.slice(0, 80), datasourceId: dsId, ...fields,
           scope: input.scope === 'dashboard' ? 'dashboard' : 'question', question: String(input.question ?? '').slice(0, 2000),
           instructions: String(input.instructions ?? '').slice(0, 1000), period: input.period === 'weekly' ? 'weekly' : 'daily',
           time: /^\d{2}:\d{2}(:\d{2})?$/.test(String(input.time)) ? (String(input.time).length === 5 ? `${input.time}:00` : String(input.time)) : '09:00:00',

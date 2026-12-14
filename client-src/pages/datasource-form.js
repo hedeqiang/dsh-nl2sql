@@ -105,8 +105,8 @@
         field('host', t('ds.slsEndpoint')),
         field('accessKeyId', 'AccessKey ID', secret),
         field('accessKeySecret', 'AccessKey Secret', secret),
-        resource('database', 'Project'),
-        resource('logstore', 'Logstore'),
+        resource('database', t('ds.slsDefaultProject')),
+        resource('logstore', t('ds.slsDefaultStore')),
         field('lookbackMinutes', t('ds.slsMinutes'), { type: 'number' }),
         h('div', { className: 'n2s-muted n2s-small', style: { alignSelf: 'center' } }, t('ds.slsHint')))
     }
@@ -155,6 +155,7 @@
         const { privacyOn, privacy, ssh, ...rest } = form
         return {
           ...rest,
+          ...(isSls ? { database: (form.database ?? '').trim(), logstore: (form.logstore ?? '').trim() } : {}),
           port: Number(form.port) || DS_TYPES.find(x => x.id === form.type).port,
           ssh: ssh.enabled ? { ...ssh, port: Number(ssh.port) || 22 } : { enabled: false },
           privacy: privacyOn ? { ...privacy, modelRows: Number(privacy.modelRows) || 0 } : null,
@@ -188,14 +189,15 @@
         h('div', { className: 'n2s-form' },
           field('name', t('ds.name'), { placeholder: t('ph.dsName') }),
           isSls ? h(SlsFields, { t, form, setForm, busy, setTest, field }) : h(React.Fragment, null,
-            field('database', isEs ? t('ds.indexPattern') : t('ds.database'), { placeholder: isEs ? 'logs-*,orders' : '' }),
+            field('database', isEs ? t('scope.defaultIndices') : t('scope.defaultDb'), { placeholder: isEs ? 'logs-*,orders' : t('scope.whenQuerying') }),
             field('host', t('ds.host')),
             field('port', t('ds.port'), { type: 'number' }),
             field('user', isEs ? t('ds.userOptional') : t('ds.user')),
             field('password', t('ds.password'), { type: 'password', placeholder: initial?.hasPassword ? t('ds.passwordKeep') : '' })),
           isEs && field('apiKey', t('ds.apiKey'), { type: 'password', placeholder: initial?.hasApiKey ? t('ds.passwordKeep') : t('ds.apiKeyHint'), full: true }),
           form.type === 'mysql' && field('charset', t('ds.charset')),
-          form.type === 'postgres' && field('schemas', t('ds.schemas'), { placeholder: 'public,sales' }),
+          form.type === 'postgres' && field('schemas', t('scope.defaultSchema'), { placeholder: 'public,sales' }),
+          form.type === 'postgres' && h('div', { className: 'n2s-small n2s-muted', style: { alignSelf: 'center' } }, t('scope.schemaHint')),
           !isSls && h('label', { className: 'n2s-check', style: { alignSelf: 'end', height: 34 } }, h('input', { type: 'checkbox', checked: Boolean(form.ssl), onChange: set('ssl') }), isEs ? t('ds.https') : t('ds.ssl')),
           field('description', t('ds.description'), { textarea: true, full: true })),
         !isSls && h('details', { className: 'n2s-details', open: form.ssh.enabled },
@@ -223,7 +225,7 @@
               h('input', { className: 'n2s-input', type: 'number', min: 0, max: 500, value: form.privacy.modelRows, onChange: e => setPrivacy('modelRows', e.target.value) })),
             h('label', { className: 'n2s-check full' }, h('input', { type: 'checkbox', checked: Boolean(form.privacy.maskSensitive), onChange: e => setPrivacy('maskSensitive', e.target.checked) }), t('settings.maskSensitive')))),
         test && h('div', { className: `n2s-notice ${test.ok ? (test.readOnlyGrant === false ? 'warn' : 'ok') : 'err'}`, style: { marginTop: 12 } },
-          test.ok ? [connectionSummary(t, form.type, test), test.viaSsh ? t('ds.viaSsh') : '', ...(test.warnings ?? [])].filter(Boolean).join(' · ') : fmt(t, 'ds.testFail', { error: test.error })),
+          test.ok ? [connectionSummary(t, form.type, test), test.viaSsh ? t('ds.viaSsh') : '', ...(test.warnings ?? []).filter(w => ![t('ds.slsRegionOk'), t('scope.connectionOk')].includes(w))].filter(Boolean).join(' · ') : fmt(t, 'ds.testFail', { error: test.error })),
         error && h('div', { className: 'n2s-notice err', style: { marginTop: 12 } }, error),
         h('div', { className: 'n2s-row', style: { marginTop: 14, justifyContent: 'flex-end' } },
           h('button', { type: 'button', className: 'n2s-btn ghost', onClick: onCancel }, t('ds.cancel')),
@@ -244,4 +246,3 @@
       const [txt, color] = map[type] ?? ['DB', '#64748b']
       return h('span', { className: 'n2s-tile', style: { color, background: `color-mix(in srgb, ${color} 12%, transparent)` }, 'aria-hidden': true }, txt)
     }
-

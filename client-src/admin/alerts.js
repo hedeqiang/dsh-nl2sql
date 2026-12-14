@@ -3,9 +3,18 @@
     function AlertForm({ t, initial, datasources, ds, onDone, onCancel }) {
       const channels = useChannels()
       const [form, setForm] = useState(() => ({ name: '', datasourceId: ds?.id, source: 'metric', metric: '', grain: 'day', sql: '', every: 'hour', at: '09:00', cooldownMin: 60, channelId: initial ? '' : (channels.find(c => c.isDefault)?.id ?? ''), mention: false, enabled: true, ...(initial ?? {}), condition: { type: 'change', direction: 'any', pct: 20, ...(initial?.condition ?? {}) } }))
-      const k = useAsync(() => (form.datasourceId ? call('getKnowledge', { datasourceId: form.datasourceId }) : null), [form.datasourceId])
+      const selected = datasources.find(d => d.id === form.datasourceId)
+      const queryScope = taskScope(selected, form)
+      const ready = selected && scopeReady(selected, queryScope)
+      const k = useAsync(() => (ready ? call('getKnowledge', { datasourceId: form.datasourceId, ...scopeFields(queryScope) }) : null), [form.datasourceId, JSON.stringify(queryScope), ready])
       const [error, setError] = useState(null)
       const [test, setTest] = useState(null)
+      const previewId = useRef(0)
+      const changeTarget = patch => {
+        previewId.current++
+        setTest(null); setError(null)
+        setForm(f => ({ ...f, metric: '', ...patch }))
+      }
       const [busy, runBusy] = useBusy()
       // Channels may load after the form opens: adopt the default once, unless the user already chose.
       const channelTouched = useRef(Boolean(initial) || Boolean(form.channelId))
@@ -19,18 +28,23 @@
       const metrics = k.value?.metrics ?? []
       const save = () => runBusy(async () => {
         setError(null)
-        try { await call('saveAlert', { ...form, cooldownMin: Number(form.cooldownMin) }); onDone() } catch (e) { setError(e.message) }
+        try { await call('saveAlert', { ...form, ...scopeFields(queryScope), cooldownMin: Number(form.cooldownMin) }); onDone() } catch (e) { setError(e.message) }
       })
       const tryIt = async () => {
-        if (test?.busy) return
+        if (!ready || test?.busy) return
+        const id = ++previewId.current
         setTest({ busy: true })
-        try { setTest(await call('previewAlert', { ...form, cooldownMin: Number(form.cooldownMin) })) } catch (e) { setTest({ error: e.message }) }
+        try {
+          const value = await call('previewAlert', { ...form, ...scopeFields(queryScope), cooldownMin: Number(form.cooldownMin) })
+          if (id === previewId.current) setTest(value)
+        } catch (e) { if (id === previewId.current) setTest({ error: e.message }) }
       }
       const c = form.condition
       return h('div', { className: 'n2s-card', style: { marginBottom: 12 } },
         h('div', { className: 'n2s-form' },
           h('label', { className: 'n2s-field' }, h('span', null, t('al.name')), h('input', { className: 'n2s-input', value: form.name, onChange: set('name'), placeholder: t('al.namePh') })),
-          h('label', { className: 'n2s-field' }, h('span', null, t('ds.select')), h('select', { className: 'n2s-select', value: form.datasourceId, onChange: set('datasourceId') }, datasources.map(d => h('option', { key: d.id, value: d.id }, d.name)))),
+          h('label', { className: 'n2s-field' }, h('span', null, t('ds.select')), h('select', { className: 'n2s-select', value: form.datasourceId, disabled: busy, onChange: e => changeTarget({ datasourceId: e.target.value, queryScope: undefined, slsScope: undefined }) }, datasources.map(d => h('option', { key: d.id, value: d.id }, d.name)))),
+          h(TaskScopePicker, { t, ds: selected, scope: queryScope, disabled: busy, onApply: scope => changeTarget({ ...scopeFields(scope), metric: scopePath(scope) === scopePath(queryScope) ? form.metric : '' }) }),
           h('div', { className: 'n2s-field full' }, h('span', null, t('al.source')), h('div', { className: 'n2s-seg' }, ['metric', 'sql'].map(v => h('button', { key: v, type: 'button', 'aria-pressed': form.source === v, onClick: () => setForm(f => ({ ...f, source: v })) }, t(`al.src.${v}`))))),
           form.source === 'metric' ? h(React.Fragment, null,
             h('label', { className: 'n2s-field' }, h('span', null, t('al.metric')), metrics.length ? h('select', { className: 'n2s-select', value: form.metric, onChange: set('metric') }, h('option', { value: '' }, '—'), metrics.map(m => h('option', { key: m.id, value: m.name }, m.name))) : h('div', { className: 'n2s-faint n2s-small' }, t('al.noMetrics'))),
@@ -55,8 +69,8 @@
         error && h('div', { className: 'n2s-notice err', style: { marginTop: 10 } }, error),
         h('div', { className: 'n2s-row', style: { marginTop: 12, justifyContent: 'flex-end' } },
           h('button', { type: 'button', className: 'n2s-btn ghost', onClick: onCancel }, t('ds.cancel')),
-          h('button', { type: 'button', className: 'n2s-btn', disabled: test?.busy, onClick: tryIt }, t('al.test')),
-          h('button', { type: 'button', className: 'n2s-btn primary', disabled: busy, onClick: save }, busy ? h('span', { className: 'n2s-spin' }) : null, t('ds.save'))))
+          h('button', { type: 'button', className: 'n2s-btn', disabled: !ready || test?.busy, onClick: tryIt }, t('al.test')),
+          h('button', { type: 'button', className: 'n2s-btn primary', disabled: !ready || busy, onClick: save }, busy ? h('span', { className: 'n2s-spin' }) : null, t('ds.save'))))
     }
 
     function AlertsTab({ t, ds, datasources }) {
@@ -82,6 +96,7 @@
           h('div', { className: 'n2s-grow', style: { minWidth: 0 } },
             h('div', { className: 'n2s-row', style: { gap: 6 } }, h('span', { className: 'n2s-list2-title' }, a.name), !a.enabled && h('span', { className: 'n2s-badge' }, t('rep.status.paused')), a.channelName && h('span', { className: 'n2s-badge' }, Icon.send(11), a.channelName)),
             h('div', { className: 'n2s-list2-sub' }, `${a.source === 'metric' ? `${a.metric} · ${t(`al.grain.${a.grain}`)}` : 'SQL'} · ${t(`al.cond.${a.condition.type}`)} ${condText(a)} · ${t(`al.every.${a.every}`)} · ${a.datasourceName}`),
+            recordScope(a) && h('div', { className: 'n2s-list2-sub', title: scopeSummary(t, recordScope(a)) }, scopeSummary(t, recordScope(a))),
             a.lastError && h('div', { className: 'n2s-list2-sub', style: { color: 'var(--n2s-err)' } }, a.lastError)),
           h('div', { className: 'n2s-list2-side' },
             h('span', { className: `n2s-statusdot ${a.state === 'firing' ? 'err' : a.lastCheckedAt ? 'ok' : ''}` }, a.state === 'firing' ? t('al.firing') : a.lastCheckedAt ? t('al.ok') : t('al.never')),
@@ -102,4 +117,3 @@
               h('td', null, e.name), h('td', { style: { whiteSpace: 'normal' } }, e.message),
               h('td', null, e.pushed ? h('span', { className: 'n2s-statusdot ok' }, t('im.sentOk')) : e.pushError ? h('span', { className: 'n2s-statusdot err', title: e.pushError }, t('im.lastFailed')) : h('span', { className: 'n2s-faint' }, '—')))))))))
     }
-

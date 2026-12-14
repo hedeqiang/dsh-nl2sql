@@ -3,11 +3,17 @@
  * Mixed into the service prototype by index.js; `this` is the service.
  */
 import { evaluateAlert } from '../analysis.js'
+import { isDeepStrictEqual } from 'node:util'
+import { savedScope } from './dashboards.js'
 import { admitSql } from '../sql-guard.js'
 import { UserError, clampInt, newId, oneOf, requireText, upsert } from './shared.js'
 
 /** Fields written by checks (not by the edit form). */
 const ALERT_RUNTIME = ['state', 'lastCheckedAt', 'lastValue', 'lastResultId', 'lastFiredAt', 'lastError']
+
+function changedTarget(before, after) {
+  return before.datasourceId !== after.datasourceId || !isDeepStrictEqual(before.queryScope ?? before.slsScope, after.queryScope ?? after.slsScope)
+}
 
 export const methods = {
   // ---------------------------------------------------------------- alerts
@@ -22,16 +28,20 @@ export const methods = {
   },
 
   /** Validate an alert definition (shared by save and preview). */
-  async normalizeAlert(input, forceId) {
+  async normalizeAlert(input) {
     const existing = input.id ? (this.state.alerts ?? []).find(a => a.id === input.id) : undefined
     if (input.id && !existing) throw new UserError('nl2sql/invalid', '告警不存在')
     const ds = this.requireDatasource(input.datasourceId ?? existing?.datasourceId)
-    const a = existing ? { ...existing } : { id: forceId ?? newId('al'), createdAt: Date.now(), state: 'ok' }
+    const a = existing ? { ...existing } : { id: newId('al'), createdAt: Date.now(), state: 'ok' }
     a.name = requireText(input.name ?? a.name, 'name', 60)
+    const scope = input.queryScope ?? input.slsScope ?? (a.datasourceId === ds.id ? a.queryScope ?? a.slsScope : undefined)
+    const scoped = this.scopedDatasource(ds, scope)
+    delete a.queryScope; delete a.slsScope
+    Object.assign(a, this.scopeFields(scoped))
     a.datasourceId = ds.id
     a.source = oneOf(input.source ?? a.source ?? 'metric', ['metric', 'sql'], 'source')
     if (a.source === 'metric') {
-      const m = this.findMetric(ds, input.metric ?? a.metric)
+      const m = this.findMetric(scoped, input.metric ?? a.metric)
       if (!m) throw new UserError('nl2sql/unknown-metric', '指标库中没有这个指标')
       a.metric = m.name
       a.grain = oneOf(input.grain ?? a.grain ?? 'day', ['hour', 'day', 'week', 'month'], 'grain')
@@ -59,7 +69,10 @@ export const methods = {
     // A check may have finished between normalize and now: keep its runtime fields
     // (last check / fire time, state) from the stored object, never the stale copy.
     const current = (this.state.alerts ?? []).find(x => x.id === a.id)
-    if (current) for (const k of ALERT_RUNTIME) { if (current[k] === undefined) delete a[k]; else a[k] = current[k] }
+    if (current && changedTarget(current, a)) {
+      for (const key of ALERT_RUNTIME) delete a[key]
+      a.state = 'ok'
+    } else if (current) for (const k of ALERT_RUNTIME) { if (current[k] === undefined) delete a[k]; else a[k] = current[k] }
     this.state.alerts = upsert(this.state.alerts ?? [], a)
     await this.save()
     this.scheduleAlerts()
@@ -82,7 +95,8 @@ export const methods = {
   async previewAlert(input) {
     // The draft is evaluated on its own: state.alerts is never touched, so concurrent
     // saves are kept and the draft is never persisted.
-    const draft = await this.normalizeAlert({ ...input, id: undefined }, `preview-${newId('al')}`)
+    const draft = await this.normalizeAlert(input)
+    draft.id = `preview-${newId('al')}`
     return this.checkAlertInner(draft.id, { dryRun: true, draft })
   },
 
@@ -96,11 +110,12 @@ export const methods = {
     let result
     // Chat-created alerts (service/subscriptions.js) run as their creator, re-resolved now.
     const actor = a.chatTarget && this.chatAlertActor ? await this.chatAlertActor(a) : undefined
+    if (ds.type === 'sls' && !a.queryScope && !a.slsScope) throw new UserError('nl2sql/invalid', '告警缺少固定的 SLS 查询范围，请编辑后保存')
     if (a.source === 'metric') {
       const range = a.grain === 'hour' ? 'last7d' : a.grain === 'month' ? 'thisYear' : a.grain === 'week' ? 'last90d' : 'last30d'
-      result = await this.queryMetric({ datasourceId: ds.id, metric: a.metric, grain: a.grain, range, filters: a.filters, title: `告警 · ${a.name}`, source: 'alert', actor })
+      result = await this.queryMetric({ datasourceId: ds.id, ...savedScope(a), metric: a.metric, grain: a.grain, range, filters: a.filters, title: `告警 · ${a.name}`, source: 'alert', actor })
     } else {
-      result = await this.runQuery({ sql: a.sql, datasourceId: ds.id, title: `告警 · ${a.name}`, source: 'alert', confirmScan: true, actor })
+      result = await this.runQuery({ sql: a.sql, datasourceId: ds.id, ...savedScope(a), title: `告警 · ${a.name}`, source: 'alert', confirmScan: true, actor })
     }
     // Series: first column = time/category, last numeric column = value.
     const vi = [...result.columns.keys()].reverse().find(i => result.columns[i].kind === 'number')
@@ -109,7 +124,9 @@ export const methods = {
     const ev = evaluateAlert(a.condition, series, { now: Date.now() })
     if (!draft) {
       const current = (this.state.alerts ?? []).find(x => x.id === id)
-      if (current) a = current
+      // Do not attribute a late result to a different scope or send it to its channel.
+      if (!current || changedTarget(a, current)) return { ...ev, pushed: false, skipped: true, state: current?.state }
+      a = current
     }
     a.lastCheckedAt = Date.now()
     a.lastValue = ev.value ?? null
@@ -120,13 +137,14 @@ export const methods = {
       a.state = 'firing'
       if (!dryRun && (cooled || force)) {
         a.lastFiredAt = Date.now()
-        const event = { id: newId('ae'), alertId: a.id, name: a.name, at: Date.now(), value: ev.value ?? null, message: ev.message, resultId: result.resultId }
+        const event = { id: newId('ae'), alertId: a.id, name: a.name, at: Date.now(), value: ev.value ?? null, message: ev.message, resultId: result.resultId, ...savedScope(a) }
         this.records.put('alertEvent', event)
         if (a.channelId || (a.chatTarget && this.deliverAlertToChat)) {
           try {
             // Optional extra Markdown from feature modules (e.g. change attribution, service/proactive.js).
             const extra = await Promise.resolve(this.beforeAlertPush?.(a, result)).catch(() => null)
-            const msg = { channelId: a.channelId, title: `⚠️ 数据告警：${a.name}`, text: `${a.mention ? '<at id=all></at> ' : ''}**${ev.message}**${extra ? `\n\n${extra}` : ''}\n\n<font color='grey'>数据源：${ds.name} · 检查时间：${new Date().toLocaleString('zh-CN', { hour12: false })}</font>`, resultIds: [result.resultId], source: 'alert' }
+            const origin = [ds.name, this.scopeLabel(result.queryScope ?? result.slsScope ?? a.queryScope ?? a.slsScope)].filter(Boolean).join(' · ')
+            const msg = { channelId: a.channelId, title: `⚠️ 数据告警：${a.name}`, text: `${a.mention ? '<at id=all></at> ' : ''}**${ev.message}**${extra ? `\n\n${extra}` : ''}\n\n<font color='grey'>数据源：${origin} · 检查时间：${new Date().toLocaleString('zh-CN', { hour12: false })}</font>`, resultIds: [result.resultId], source: 'alert' }
             if (a.chatTarget && this.deliverAlertToChat) await this.deliverAlertToChat(a, msg); else await this.sendToChannel(msg)
             pushed = true
             event.pushed = true

@@ -161,7 +161,7 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     await menu('更多操作 · 各状态订单', '删除这条提问记录')
     await clickEl([...document.querySelectorAll('.n2s-modal button')].find((b) => b.textContent === '删除'), 40)
     const del = rpcCalls.filter((c) => c.method === 'deleteHistory').pop()
-    assert.deepEqual(del.payload, { title: '各状态订单', datasourceId: 'd1' })
+    assert.deepEqual(del.payload, { title: '各状态订单', datasourceId: 'd1', queryScope: null })
     assert.doesNotMatch(document.querySelector('.n2s-recent').textContent, /各状态订单/)
     assert.equal(rpcCalls.filter((c) => c.method === 'askSuggestions').pop().payload.recentLimit, 3)
   })
@@ -422,6 +422,15 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     await setValue(secrets[1], 'demo-secret')
     const project = document.getElementById('n2s-sls-database')
     const logstore = document.getElementById('n2s-sls-logstore')
+    assert.match(text(), /默认 Project（可选）/)
+    assert.match(text(), /默认 Logstore（可选）/)
+    const connection = responses.testConnection
+    responses.testConnection = { ok: true, version: 'SLS', latencyMs: 4, tableCount: 0 }
+    await click('测试连接')
+    const region = rpcCalls.filter(c => c.method === 'testConnection').at(-1).payload
+    assert.deepEqual([region.database, region.logstore], ['', ''])
+    assert.doesNotMatch(text(), /0 个 Logstore|!!ds\./)
+    responses.testConnection = connection
     assert.match(logstore.placeholder, /先填写 Project/)
     assert.ok(logstore.parentElement.querySelector('button[aria-haspopup=listbox]').disabled)
     const options = () => [...document.querySelectorAll('.n2s-form [role=option]')]
@@ -445,6 +454,9 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     assert.deepEqual([p.accessKeyId, p.accessKeySecret], ['demo-id', 'demo-secret'])
     await setValue(project, 'other-project')
     assert.equal(logstore.value, '')
+    await click('测试连接')
+    const projectOnly = rpcCalls.filter(c => c.method === 'testConnection').at(-1).payload
+    assert.deepEqual([projectOnly.database, projectOnly.logstore], ['other-project', ''])
     responses.listSlsResources = () => []
     await clickEl(logstore.parentElement.querySelector('button[aria-haspopup=listbox]'))
     assert.match(text(), /暂无可选项/)
@@ -1204,7 +1216,7 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     const origStart = ctx.uiWorkspace.startSession
     const composer = regs['conversation.input.left:nl2sql-datasource']
     const mount = async (sessionId) => { const el = document.body.appendChild(document.createElement('div')); const r = createRoot(el); await act(async () => { r.render(React.createElement(composer, { sessionId })) }); await settle(40); return () => act(async () => { r.unmount(); el.remove() }) }
-    const binds = () => rpcCalls.filter((c) => c.method === 'bindSession').map((c) => `${c.payload.sessionId}=${c.payload.datasourceId}`)
+    const binds = () => rpcCalls.filter((c) => ['bindSession', 'setQueryScope', 'setSlsScope'].includes(c.method)).map((c) => `${c.payload.sessionId}=${c.payload.datasourceId}`)
     // a conversation the composer already showed before the ask is never claimed
     const u0 = await mount('seen-before')
     await selectDs('d2'); await tabEl('ask'); await settle(40)
@@ -1217,6 +1229,7 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     assert.deepEqual(binds().slice(b0), [], 'no session bound before ours appears')
     const u3 = await mount('new-1')
     assert.deepEqual(binds().slice(b0), ['new-1=d2'])
+    assert.deepEqual(rpcCalls.filter(c => c.method === 'setQueryScope').at(-1).payload.queryScope, { database: 'db2' })
     await u1(); await u2(); await u3()
     ctx.uiWorkspace.startSession = origStart
     await selectDs('d1')
@@ -1298,6 +1311,241 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     await selectDs('d2')
     assert.ok(!document.querySelector('.n2s-direct .n2s-result'), 'result of d1 gone after switching')
     await selectDs('d1')
+  })
+
+  await test('SLS: empty defaults, scoped Ask/SQL, pin and edit, no stale result after switching projects', async () => {
+    const saved = { listDatasources: responses.listDatasources, listSlsResources: responses.listSlsResources, runQuery: responses.runQuery, askSuggestions: responses.askSuggestions }
+    const origStart = ctx.uiWorkspace.startSession
+    const scope = { project: 'project-a', logstore: 'web-access', lookbackMinutes: 15 }
+    const start = rpcCalls.length
+    const calls = name => rpcCalls.slice(start).filter(r => r.method === name).map(r => r.payload)
+    const trigger = () => rootEl.querySelector('.n2s-ask-head .n2s-scope-trigger')
+    const pick = async project => {
+      await clickEl(trigger())
+      const dialog = document.querySelector('.n2s-scope-modal')
+      await click(project, dialog)
+      assert.deepEqual(calls('listSlsResources').at(-1), { id: 'd2', database: project })
+      await click('web-access', dialog)
+      await click('最近 15 分钟', dialog)
+      await click('应用', dialog)
+    }
+    let prompt
+    responses.listDatasources = [ds, { ...ds2, type: 'sls', database: '', logstore: '', lookbackMinutes: 60 }]
+    responses.askSuggestions = () => ({ examples: ['查看日志'], recent: ['project-a', 'project-b'].map(project => ({ question: '按分钟统计', at: Date.now(), slsScope: { ...scope, project } })) })
+    responses.listSlsResources = p => p.database ? ['web-access'] : ['project-a', 'project-b']
+    responses.runQuery = p => ({ ...result, resultId: 'sls-result', sql: p.sql, datasourceId: 'd2', datasourceName: '第二库', slsScope: p.slsScope })
+    ctx.uiWorkspace.startSession = (_, options) => { prompt = options.prompt; return 'new-sls-ask' }
+    try {
+      await tabEl('ask'); await selectDs('d2')
+      assert.doesNotMatch(rootEl.querySelector('.n2s-ask-head').textContent, /undefined|!![a-z]+\./)
+      await click('直接写 SQL', rootEl)
+      const sql = rootEl.querySelector('.n2s-sqlbox textarea')
+      await setValue(sql, 'SELECT count(*) FROM "web-access"')
+      assert.ok(findButton('执行', rootEl).disabled && findButton('执行计划', rootEl).disabled)
+      await act(async () => sql.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })))
+      assert.equal(calls('runQuery').length, 0)
+      await pick(scope.project)
+      assert.ok(calls('listSlsResources').some(p => p.id === 'd2' && !p.database))
+      await click('执行计划', rootEl); await click('执行', rootEl)
+      assert.deepEqual(calls('explain').at(-1).slsScope, scope)
+      assert.deepEqual(calls('runQuery').at(-1).slsScope, scope)
+      const card = rootEl.querySelector('.n2s-direct .n2s-result')
+      assert.match(card.textContent, /project-a \/ web-access/)
+      await clickEl(card.querySelector('[aria-label="固定到看板"]'))
+      assert.deepEqual(calls('pinWidget').at(-1).slsScope, scope)
+      await clickEl(card.querySelector('[aria-label="更多操作"]'))
+      await click('编辑并重新执行', document.querySelector('.n2s-menu'))
+      await click('执行', card)
+      assert.equal(calls('runQuery').length, 2)
+      assert.deepEqual(calls('runQuery').at(-1).slsScope, scope)
+      await pick('project-b')
+      assert.ok(!rootEl.querySelector('.n2s-direct .n2s-result'))
+      assert.doesNotMatch(text(), /EXPLAIN/)
+      await click('自然语言', rootEl)
+      await menu('更多操作 · 按分钟统计', '删除这条提问记录')
+      assert.match(modal().textContent, /project-a/)
+      await click('删除', modal())
+      assert.deepEqual(calls('deleteHistory').at(-1).slsScope, scope)
+      assert.equal(rootEl.querySelectorAll('.n2s-recent-row').length, 1)
+      assert.match(rootEl.querySelector('.n2s-recent').textContent, /project-b/)
+      await setValue(rootEl.querySelector('.n2s-askbox textarea'), '按分钟统计')
+      await click('前往会话', rootEl)
+      assert.match(prompt, /project-b/); assert.match(prompt, /web-access/); assert.match(prompt, /15/)
+      assert.doesNotMatch(prompt, /project-a/)
+    } finally {
+      ctx.uiWorkspace.startSession = origStart
+      Object.assign(responses, saved)
+      await selectDs('d1')
+    }
+  })
+
+  await test('SLS: search historical project and rerun the original scope in history and results', async () => {
+    const saved = { listHistory: responses.listHistory, getResult: responses.getResult, runQuery: responses.runQuery }
+    const scope = { project: 'archived-project', logstore: 'web-access', lookbackMinutes: 360 }
+    const entry = { ...saved.listHistory[0], resultId: 'scoped-old', slsScope: scope, title: '总数', sql: 'SELECT count(*) FROM "web-access"' }
+    responses.listHistory = [entry, { ...entry, id: 'h-other', resultId: 'other', slsScope: { ...scope, project: 'new-project' } }]
+    responses.getResult = p => p.resultId === 'scoped-old' ? null : { ...result, slsScope: scope, resultId: p.resultId }
+    responses.runQuery = { ...result, resultId: 'scoped-new', slsScope: scope }
+    const start = rpcCalls.length
+    try {
+      await tabEl('history')
+      await clickEl(rootEl.querySelector('.n2s-hist-main'))
+      assert.match(text(), /archived-project \/ web-access/)
+      await click('重新执行', rootEl)
+      await tabEl('results')
+      await setValue(rootEl.querySelector('.n2s-work-filters input'), 'archived-project/web-access')
+      assert.equal(rootEl.querySelectorAll('.n2s-work-item').length, 1)
+      await click('重新执行', rootEl)
+      assert.match(rootEl.querySelector('.n2s-work-detail').textContent, /archived-project \/ web-access/)
+      assert.deepEqual(rpcCalls.slice(start).filter(c => c.method === 'runQuery').map(c => c.payload.slsScope), [scope, scope])
+    } finally { Object.assign(responses, saved); await tabEl('ask') }
+  })
+
+  await test('MySQL: SQL drafts, plans, results and freshness follow the selected database', async () => {
+    const saved = { listDatasources: responses.listDatasources, discoverResources: responses.discoverResources, runQuery: responses.runQuery }
+    const before = rpcCalls.length
+    const calls = method => rpcCalls.slice(before).filter(r => r.method === method).map(r => r.payload)
+    const pick = async database => {
+      await clickEl(rootEl.querySelector('.n2s-ask-head .n2s-query-scope-trigger'))
+      await clickEl(modal().querySelector(`.n2s-resource-option[title="${database}"]`))
+      await clickEl(modal().querySelector('button.primary'))
+    }
+    responses.listDatasources = [ds, { ...ds2, type: 'mysql', database: 'billing' }]
+    responses.discoverResources = () => ['billing', 'settlement']
+    responses.runQuery = p => ({ ...result, datasourceId: 'd2', queryScope: p.queryScope, sql: p.sql })
+    try {
+      await tabEl('ask'); await selectDs('d2'); await click('直接写 SQL', rootEl)
+      const editor = () => rootEl.querySelector('.n2s-sqlbox textarea')
+      const sql = 'SELECT amount FROM payments'
+      await setValue(editor(), sql); await click('执行计划', rootEl); await click('执行', rootEl)
+      assert.deepEqual(calls('runQuery').at(-1).queryScope, { database: 'billing' })
+      assert.ok(rootEl.querySelector('.n2s-direct .n2s-result').textContent.includes('billing'))
+      await pick('settlement')
+      assert.equal(editor().value, '')
+      assert.ok(!rootEl.querySelector('.n2s-direct .n2s-result'))
+      assert.doesNotMatch(rootEl.textContent, /EXPLAIN/)
+      await setValue(editor(), sql); await click('执行计划', rootEl); await click('执行', rootEl)
+      await clickEl(rootEl.querySelector('.n2s-direct .n2s-result [aria-label="固定到看板"]'))
+      for (const method of ['askSuggestions', 'runQuery', 'explain', 'pinWidget']) {
+        assert.deepEqual(calls(method).at(-1).queryScope, { database: 'settlement' }, method)
+        assert.ok(!('slsScope' in calls(method).at(-1)))
+      }
+      assert.deepEqual(calls('freshnessFor').filter(p => p.sql === sql).map(p => p.queryScope.database), ['billing', 'settlement'])
+      await setValue(editor(), 'SELECT 2'); await pick('billing')
+      assert.equal(editor().value, sql)
+      assert.deepEqual(missingKeys(), [])
+    } finally { Object.assign(responses, saved); await selectDs('d1') }
+  })
+
+  await test('PostgreSQL: selected database/schema routed to analysis, preview, overview and freshness', async () => {
+    const saved = { listDatasources: responses.listDatasources, discoverResources: responses.discoverResources }
+    const before = rpcCalls.length
+    responses.listDatasources = [ds, { ...ds2, type: 'postgres', database: 'finance', schemas: 'public' }]
+    responses.discoverResources = p => p.kind === 'databases' ? ['finance', 'archive'] : ['public', 'sales']
+    try {
+      await tabEl('ask'); await selectDs('d2'); await tabEl('schema')
+      await clickEl(rootEl.querySelector('.n2s-toolbar .n2s-query-scope-trigger'))
+      await clickEl(modal().querySelector('.n2s-resource-option[title="archive"]'))
+      await clickEl(modal().querySelector('.n2s-resource-option[title="sales"]'))
+      await clickEl(modal().querySelector('button.primary')); await settle(40)
+      await click(dict['schema.preview'], rootEl); await click('自动概览', rootEl)
+      for (const method of ['analyzeSchema', 'runQuery', 'tableOverview', 'freshnessFor']) {
+        const matching = rpcCalls.slice(before).filter(r => r.method === method && r.payload.datasourceId !== 'd1')
+        assert.deepEqual(matching.at(-1)?.payload.queryScope, { database: 'archive', schema: 'sales' }, method)
+      }
+      assert.deepEqual(missingKeys(), [])
+    } finally { Object.assign(responses, saved); await tabEl('ask'); await selectDs('d1') }
+  })
+
+  await test('Elasticsearch and SQLite: query with filtered indices/alias and explicit table', async () => {
+    const saved = { listDatasources: responses.listDatasources, discoverResources: responses.discoverResources }
+    const execute = async sql => {
+      await click('直接写 SQL', rootEl)
+      await setValue(rootEl.querySelector('.n2s-sqlbox textarea'), sql)
+      await click('执行', rootEl)
+      return rpcCalls.filter(r => r.method === 'runQuery').at(-1).payload.queryScope
+    }
+    responses.discoverResources = p => ({ indices: ['order-2026'], aliases: ['order-legacy'], tables: ['invoices'] })[p.kind]
+    try {
+      responses.listDatasources = [ds, { ...ds2, type: 'elasticsearch', database: '*' }]
+      await tabEl('ask'); await selectDs('d2')
+      await clickEl(rootEl.querySelector('.n2s-ask-head .n2s-query-scope-trigger'))
+      await clickEl(modal().querySelector('.n2s-resource-option[title="order-2026"]'))
+      await click(dict['scope.aliases'], modal())
+      await clickEl(modal().querySelector('.n2s-resource-option[title="order-legacy"]'))
+      const range = modal().querySelector('select')
+      await act(async () => { range.value = '60'; range.dispatchEvent(new window.Event('change', { bubbles: true })) })
+      await clickEl(modal().querySelector('button.primary'))
+      assert.deepEqual(await execute('SELECT COUNT(*) FROM "order-2026"'), { indices: ['order-2026', 'order-legacy'], timeField: '@timestamp', lookbackMinutes: 60 })
+      await selectDs('d1')
+      responses.listDatasources = [ds, { ...ds2, type: 'sqlite', database: 'files' }]
+      await selectDs('d2')
+      await clickEl(rootEl.querySelector('.n2s-ask-head .n2s-query-scope-trigger'))
+      await clickEl(modal().querySelector('.n2s-resource-option[title="invoices"]'))
+      await clickEl(modal().querySelector('button.primary'))
+      assert.deepEqual(await execute('SELECT * FROM invoices'), { table: 'invoices' })
+      assert.deepEqual(missingKeys(), [])
+    } finally { Object.assign(responses, saved); await selectDs('d1') }
+  })
+
+  await test('resource history and chat retain the original scope across reruns and scope changes', async () => {
+    const saved = { listHistory: responses.listHistory, getResult: responses.getResult, runQuery: responses.runQuery }
+    const queryScope = { database: 'archive', schema: 'sales' }
+    const item = { ...saved.listHistory[0], resultId: 'archive-r', queryScope, title: '归档统计' }
+    responses.listHistory = [item, { ...item, id: 'h-latest', resultId: 'latest-r', queryScope: { database: 'finance', schema: 'sales' } }]
+    responses.runQuery = { ...result, resultId: 'rerun-archive', queryScope }
+    responses.getResult = p => p.resultId === 'rerun-archive' ? responses.runQuery : null
+    const host = document.body.appendChild(document.createElement('div'))
+    const toolRoot = createRoot(host)
+    const start = rpcCalls.length
+    const changes = []
+    const onChange = e => changes.push(e.detail.sessionId)
+    window.addEventListener('n2s-scope-change', onChange)
+    try {
+      await tabEl('history'); await clickEl(rootEl.querySelector('.n2s-hist-main'))
+      assert.match(rootEl.querySelector('.n2s-hist-detail').textContent, /archive.*sales/)
+      await click('重新执行', rootEl); await tabEl('results')
+      await setValue(rootEl.querySelector('.n2s-work-filters input'), 'archive')
+      assert.equal(rootEl.querySelectorAll('.n2s-work-item').length, 1)
+      await click('重新执行', rootEl)
+      assert.match(rootEl.querySelector('.n2s-work-detail').textContent, /archive.*sales/)
+      assert.deepEqual(rpcCalls.slice(start).filter(r => r.method === 'runQuery').map(r => r.payload.queryScope), [queryScope, queryScope])
+      const action = regs['tool.call.toolview:nl2sql_scope']
+      await act(async () => toolRoot.render(React.createElement(action, { sessionId: 'multi-scope', phase: 'result', block: { meta: { queryScopeChanged: true, queryScope } } })))
+      assert.match(host.textContent, /archive.*sales/)
+      assert.deepEqual(changes, ['multi-scope'])
+    } finally {
+      window.removeEventListener('n2s-scope-change', onChange)
+      await act(async () => toolRoot.unmount()); host.remove()
+      Object.assign(responses, saved); await tabEl('ask')
+    }
+  })
+
+  await test('resource browser opens Ask and Schema with the picked database but leaves defaults intact', async () => {
+    const saved = { listDatasources: responses.listDatasources, discoverResources: responses.discoverResources }
+    const start = ctx.uiWorkspace.startSession
+    let prompt
+    ctx.uiWorkspace.startSession = (_, options) => { prompt = options.prompt; return 'browsed-session' }
+    responses.listDatasources = [ds, { ...ds2, type: 'mysql', database: 'old_database' }]
+    responses.discoverResources = () => ['old_database', 'new_database']
+    try {
+      await selectDs('d1'); await openAdmin('数据源')
+      const row = [...rootEl.querySelectorAll('.n2s-list2-row')].find(el => el.textContent.includes(ds2.name))
+      await clickEl(row.querySelector('.n2s-browse'))
+      await clickEl(modal().querySelector('.n2s-resource-option[title="new_database"]'))
+      await clickEl(modal().querySelector('button.primary'))
+      assert.match(rootEl.querySelector('.n2s-ask-head .n2s-query-scope-trigger').textContent, /new_database/)
+      assert.equal(responses.listDatasources[1].database, 'old_database')
+      await setValue(rootEl.querySelector('.n2s-askbox textarea'), '查询明细')
+      await click('前往会话', rootEl)
+      assert.match(prompt, /new_database/)
+      await tabEl('schema')
+      assert.deepEqual(rpcCalls.filter(c => c.method === 'analyzeSchema').at(-1).payload.queryScope, { database: 'new_database' })
+    } finally {
+      ctx.uiWorkspace.startSession = start
+      Object.assign(responses, saved)
+      await tabEl('ask'); await selectDs('d1')
+    }
   })
 
   for (const [k, v] of Object.entries(baseResponses)) responses[k] = v

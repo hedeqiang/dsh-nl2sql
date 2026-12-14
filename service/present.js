@@ -17,6 +17,7 @@ import { request } from '../channels/http.js'
 import { admitSql } from '../sql-guard.js'
 import { buildPptx, PPTX_MEDIA_TYPE } from './pptx.js'
 import { UserError, lastDailySlot, newId, requireText } from './shared.js'
+import { savedScope } from './dashboards.js'
 
 const MAX_WIDGETS = 30
 const FONT_STACK = 'PingFang SC, Hiragino Sans GB, Microsoft YaHei, Noto Sans CJK SC, Noto Sans SC, sans-serif'
@@ -379,7 +380,8 @@ export const methods = {
       const ds = this.requireDatasource(src.datasourceId)
       const sql = requireText(src.sql, 'sql', 20000)
       try { admitSql(sql, { dialect: ds.type ?? 'mysql' }) } catch (error) { throw Object.assign(new UserError('nl2sql/invalid', error.message), { field: 'sql' }) }
-      source = { datasourceId: ds.id, sql }
+      const scope = src.queryScope ?? src.slsScope ?? (existing?.source?.datasourceId === ds.id ? existing.source.queryScope ?? existing.source.slsScope : undefined)
+      source = { datasourceId: ds.id, sql, ...this.scopeFields(this.scopedDatasource(ds, scope)) }
     }
     const time = /^\d{1,2}:\d{2}$/.test(String(merged.schedule?.time ?? '')) ? String(merged.schedule.time).padStart(5, '0') : '08:00'
     const sync = {
@@ -423,7 +425,7 @@ export const methods = {
       // 1. data (always through runQuery: admission, policy, row rules, masking, audit)
       const r = sync.source?.widgetId
         ? await this.runWidget(sync.source.widgetId, undefined, { useCache: false })
-        : await this.runQuery({ sql: sync.source.sql, datasourceId: sync.source.datasourceId, title: `多维表格同步：${sync.name}`, source: 'bitable', confirmScan: true, useCache: false })
+        : await this.runQuery({ sql: sync.source.sql, datasourceId: sync.source.datasourceId, ...savedScope(sync.source), title: `多维表格同步：${sync.name}`, source: 'bitable', confirmScan: true, useCache: false })
       run.rows = r.rows.length
       run.truncated = Boolean(r.truncated)
       const base = `/open-apis/bitable/v1/apps/${encP(sync.appToken)}/tables/${encP(sync.tableId)}`

@@ -1,3 +1,8 @@
+    function shareCaption(t, result, fallbackTitle) {
+      const scope = recordScope(result)
+      return [result?.datasourceName, scope && scopeSummary(t, scope), result?.title || fallbackTitle || t('hist.untitled')].filter(Boolean).join(' · ')
+    }
+
     // Freeze the selection and destination on open, even if a new result arrives.
     function ShareButton({ t, items = [], message, batch, disabled, onSent }) {
       const channels = useChannels()
@@ -7,7 +12,7 @@
       const open = () => setDraft({
         channelId: target?.id, message, resultIds: items.map(r => r.resultId),
         title: message ? '' : batch ? fmt(t, 'ws.count', { n: items.length }) : items[0]?.title || t('tool.query'),
-        captions: items.map(r => [r.datasourceName, r.title || t('hist.untitled')].filter(Boolean).join(' · ')),
+        captions: items.map(r => shareCaption(t, r)),
       })
       const hint = message ? `${label} · ${t('im.sendReply')}` : label
       return h(React.Fragment, null,
@@ -32,7 +37,8 @@
           setForm(f => ({ ...f, text: p.text, title: f.title || (p.text.split('\n').map(l => l.replace(/^#+\s*|\*\*/g, '').trim()).find(Boolean) ?? '').slice(0, 60) }))
           setResultIds(p.resultIds)
           setTotal(p.total ?? p.resultIds.length)
-          setCaptions(p.resultIds.map((_, i) => p.titles?.[i] || t('hist.untitled')))
+          const byId = new Map((p.entries ?? []).map(entry => [entry.resultId, entry]))
+          setCaptions(p.resultIds.map((id, i) => shareCaption(t, byId.get(id), p.titles?.[i])))
           setLoading(false)
         }, (e) => { setState({ error: e.message }); setLoading(false) })
       }, [])
@@ -68,7 +74,7 @@
         setState({ busy: true })
         try {
           const res = initial.dashboard
-            ? await call('sendDashboard', { channelId: form.channelId, title: form.title, attachFull: form.attachFull, ...(form.chartMode ? { chartMode: form.chartMode } : {}) })
+            ? await call('sendDashboard', { dashboardId: initial.dashboardId, channelId: form.channelId, title: form.title, attachFull: form.attachFull, ...(form.chartMode ? { chartMode: form.chartMode } : {}) })
             : await call('sendToChannel', { channelId: form.channelId, title: form.title, text: form.text, resultIds, includeSql: form.includeSql, attachFull: form.attachFull, ...(form.chartMode ? { chartMode: form.chartMode } : {}), sessionId: initial.message?.sessionId })
           sent.current = true
           setState({ ok: `${fmt(t, 'im.sent', { channel: res.channel, images: res.images })}${res.files ? ` · ${t('im.sentFile')}` : ''}`, warn: res.warning })
@@ -93,7 +99,7 @@
               h('div', { className: 'n2s-muted n2s-small' }, initial.dashboard ? t('im.dashboardHint') : fmt(t, 'im.attach', { count: resultIds.length })),
               total > resultIds.length && h('div', { className: 'n2s-notice warn' }, fmt(t, 'im.replyLimit', { count: total })),
               captions.length > 0 && h('div', { className: 'n2s-share-review' },
-                h('strong', null, t('im.fullScope')),
+                !initial.dashboard && h('strong', null, t('im.fullScope')),
                 h('ol', null, captions.map((caption, i) => h('li', { key: i }, caption)))),
               (resultIds.length > 0 || initial.dashboard) && h('div', { className: 'n2s-row' },
                 h('span', { className: 'n2s-small' }, t('im.chartMode')),

@@ -4,23 +4,42 @@
  */
 import { aliasExpr, buildAttributionSql, buildBreakdownSql, buildDetailSql, buildMetricSql, computeAttribution, isAdditive, parseSelect, quoteName, rankDimensions } from '../analysis.js'
 import { FilterInjectionError, applyFilters, normalizeFilters } from '../filters.js'
-import { checkAccess, filterSchema, policyActive, referencedTables, resultColumnPolicy } from '../policy.js'
+import { analyzeIdentifiers, checkAccess, columnHidden, columnMasked, filterSchema, policyActive, referencedTables, resultColumnPolicy } from '../policy.js'
 import { admitSql, prepareSql, stripSql } from '../sql-guard.js'
+import { checkScopeSql } from './scope-sql.js'
 import { cacheKey } from '../store.js'
 import { createHash } from 'node:crypto'
 import { writeXlsx } from '../xlsx.js'
 import { RESULT_CACHE_LIMIT, SENSITIVE_NAME, parseValueLabels, SENSITIVE_RULES_VERSION, isCredentialToken, UserError, callContext, columnKind, fillChartHint, fmtNum, maskValue, newId, normalizeChart, suggestChart, summarize } from './shared.js'
 
 export const methods = {
+  checkIndexScope(ds, sql, schema, actor) {
+    if (ds.type !== 'elasticsearch' || !schema) return
+    if (!policyActive(this.policyFor(ds)) && !this.rowRulesFor(actor, ds).length) return
+    const { fromTargets } = analyzeIdentifiers(sql, { dialect: ds.type })
+    if (!fromTargets.length || fromTargets.some(name => /[*,?]/.test(name) || !schema.tables.some(t => t.name === name && !t.indices))) {
+      throw new UserError('nl2sql/access-denied', '存在表、列或行限制时，请查询已授权的具体 Elasticsearch 索引')
+    }
+    const field = ds.queryScope?.timeField
+    if (field && fromTargets.some(index => columnHidden(ds.policy, index, field) || columnMasked(ds.policy, index, field))) throw new UserError('nl2sql/access-denied', '时间字段受访问控制限制')
+  },
+
   // ---------------------------------------------------------------- query
 
-  async runQuery({ sql, datasourceId, sessionId, title, chart, source, confirmScan, filters, useCache, actor, governed, maxRows }) {
+  async runQuery({ sql, datasourceId, sessionId, queryScope, slsScope, title, chart, source, confirmScan, filters, useCache, actor, governed, maxRows }) {
     actor ??= this.actorFor(sessionId)
-    const ds = this.datasourceForSession(sessionId, datasourceId)
-    this.assertAccess(actor, ds)
+    const connection = this.datasourceForSession(sessionId, datasourceId)
+    this.assertAccess(actor, connection)
+    let ds
+    try { ds = this.scopedDatasource(connection, queryScope ?? slsScope, sessionId, actor) }
+    catch (error) {
+      if (error.code === 'nl2sql/access-denied') this.audit({ ds: connection, sessionId, source, sql, title, status: 'blocked', error: error.message, actor })
+      throw error
+    }
+    const scope = this.queryScopeOf(ds)
     // Viewers run only governed SQL: metric library, verified examples, dashboard widgets.
     if (actor?.role === 'viewer' && !governed && !this.isVerifiedExample(ds, sql)) this.assertCanWriteSql(actor)
-    if (sessionId && !this.state.sessions[sessionId]) {
+    if (sessionId && !queryScope && !slsScope && !this.state.sessions[sessionId]) {
       this.state.sessions[sessionId] = ds.id
       await this.save()
     }
@@ -29,7 +48,8 @@ export const methods = {
     const dialect = ds.type ?? 'mysql'
     let admitted = admitSql(sql, { dialect })
     const policy = this.policyFor(ds)
-    const fullSchema = policyActive(policy) || filters?.length ? await this.analyzeSchema(ds.id) : (this.schemas.get(ds.id) ?? await this.readSchemaFile(ds.id))
+    const fullSchema = policyActive(policy) || filters?.length ? await this.analyzeSchema(ds.id, this.scopeFields(ds)) : (this.schemas.get(this.schemaKey(ds)) ?? await this.readSchemaFile(ds.id, ds))
+    this.checkIndexScope(ds, admitted.sql, fullSchema, actor)
     const denied = checkAccess(admitted.sql, policy, fullSchema, admitted.head, { dialect })
     if (denied) {
       this.audit({ ds, sessionId, source, sql: admitted.sql, title, status: 'blocked', error: denied, actor })
@@ -53,7 +73,8 @@ export const methods = {
     const rowRules = this.rowRulesFor(actor, ds)
     const rowRulesSig = rowRules.length ? rowRulesSignature(rowRules) : undefined
     if (rowRules.length) {
-      const schemaForRules = fullSchema ?? await this.analyzeSchema(ds.id)
+      const schemaForRules = fullSchema ?? await this.analyzeSchema(ds.id, this.scopeFields(ds))
+      this.checkIndexScope(ds, admitted.sql, schemaForRules, actor)
       const refs = referencedTables(admitted.sql, schemaForRules.tables, { dialect })
       const needed = rowRules.filter(r => refs.some(t => schemaForRules.tables.find(x => x.name === t)?.columns.some(c => c.name.toLowerCase() === r.column.toLowerCase())))
       if (needed.length) {
@@ -85,9 +106,15 @@ export const methods = {
         appliedFilters = [...appliedFilters, ...f.applied.map(a => ({ ...a, description: `行级权限：${a.description ?? a.column}`, rowPolicy: true }))]
       }
     }
+    // Validate the final statement including all injected predicates. Never serve
+    // a cache hit, explain or execute a statement outside the selected scope.
+    try { checkScopeSql(ds, admitted.sql) } catch (error) {
+      this.audit({ ds, sessionId, source, sql: admitted.sql, title, status: 'blocked', error: error.message, actor })
+      throw error
+    }
     // Query cache: dashboards, reruns and reports reuse a recent identical result.
     const ttlMs = (settings.cacheTtlSec ?? 0) * 1000
-    const key = ttlMs > 0 && useCache && this.store ? cacheKey([ds.id, admitted.sql, settings.maxRows, settings.maskSensitive, SENSITIVE_RULES_VERSION, ds.policy ?? null, ds.updatedAt ?? 0, rowRules, rowRulesSig ?? null]) : null
+    const key = ttlMs > 0 && useCache && this.store ? cacheKey([ds.id, ...(scope ? [ds.host, scope] : []), admitted.sql, settings.maxRows, settings.maskSensitive, SENSITIVE_RULES_VERSION, ds.policy ?? null, ds.updatedAt ?? 0, rowRules, rowRulesSig ?? null]) : null
     if (key) {
       const hit = this.store.cached(key, ttlMs)
       if (hit && (hit.rowRulesSig ?? undefined) === rowRulesSig) {
@@ -171,6 +198,7 @@ export const methods = {
       resultId,
       datasourceId: ds.id,
       datasourceName: ds.name,
+      ...this.scopeFields(ds),
       sql: admitted.sql,
       executedSql: prepared,
       ...(appliedFilters.length ? { filters: appliedFilters, baseSql: sql } : {}),
@@ -198,6 +226,7 @@ export const methods = {
     this.records.put('history', {
       id: newId('h'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, sessionId: sessionId ?? null,
       source: source ?? 'ui', title: title ? String(title).slice(0, 120) : '', sql, status,
+      ...this.scopeFields(ds),
       ...(resultId ? { fields: this.results.get(resultId)?.columns.map(c => c.name), logstore: ds.logstore } : {}),
       ...(cached ? { cached: true } : {}),
       ...(who ? { actor: { id: who.id, name: who.name, kind: who.kind } } : {}),
@@ -220,11 +249,14 @@ export const methods = {
     return { message: `执行计划显示会全表扫描大表：${detail}，超过阈值 ${settings.scanGuardRows.toLocaleString()} 行。请增加带索引的过滤条件（如时间范围、主键/索引列），或改用聚合；确认要执行时，使用 confirmScan=true 重新调用。` }
   },
 
-  async explain({ sql, datasourceId, sessionId }) {
-    const ds = this.datasourceForSession(sessionId, datasourceId)
+  async explain({ sql, datasourceId, sessionId, queryScope, slsScope }) {
+    const ds = this.scopedDatasource(this.datasourceForSession(sessionId, datasourceId), queryScope ?? slsScope, sessionId)
     const admitted = admitSql(sql, { dialect: ds.type ?? 'mysql' })
     if (admitted.head !== 'SELECT') throw new UserError('nl2sql/invalid', '只能对 SELECT 生成执行计划')
-    const denied = checkAccess(admitted.sql, this.policyFor(ds), await this.analyzeSchema(ds.id), admitted.head, { dialect: ds.type ?? 'mysql' })
+    checkScopeSql(ds, admitted.sql)
+    const schema = await this.analyzeSchema(ds.id, this.scopeFields(ds))
+    this.checkIndexScope(ds, admitted.sql, schema, this.actorFor(sessionId))
+    const denied = checkAccess(admitted.sql, this.policyFor(ds), schema, admitted.head, { dialect: ds.type ?? 'mysql' })
     if (denied) throw new UserError('nl2sql/access-denied', denied)
     const res = await this.withDriver(ds, d => d.explain(admitted.sql, { timeoutMs: this.settingsFor(ds).timeoutMs }))
     return { datasourceId: ds.id, dialect: ds.type ?? 'mysql', plan: res.plan, scans: res.scans }
@@ -261,8 +293,14 @@ export const methods = {
    */
   assertResultAccess(r, actor) {
     if (!actor || actor.kind === 'owner') return
+    if (r.reconcileSources) {
+      for (const source of r.reconcileSources) this.assertResultAccess(source, actor)
+      return
+    }
     const ds = this.requireDatasource(r.datasourceId)
     this.assertAccess(actor, ds)
+    const original = this.originalDatasource(r)
+    this.resolveQueryScope(ds, this.queryScopeOf(original), undefined, actor)
     const rules = this.rowRulesFor(actor, ds)
     if (rules.length && (!r.filters?.some(f => f.rowPolicy) || r.rowRulesSig !== rowRulesSignature(rules))) throw new UserError('nl2sql/row-policy', '该结果未按你的行级权限过滤，不能使用，请重新查询')
   },
@@ -308,6 +346,8 @@ export const methods = {
     const view = {
       resultId: result.resultId,
       datasource: result.datasourceName,
+      ...(result.queryScope ? { queryScope: result.queryScope } : {}),
+      ...(result.slsScope ? { slsScope: result.slsScope } : {}),
       rowCount: result.rowCount,
       truncated: result.truncated,
       elapsedMs: result.elapsedMs,
@@ -331,17 +371,17 @@ export const methods = {
   // -------------------------------------------------------------- metrics
 
   findMetric(ds, ref) {
-    const k = this.knowledgeFor(ds.id)
+    const k = this.getKnowledge(ds.id, this.queryScopeOf(ds))
     const q = String(ref ?? '').trim().toLowerCase()
     return k.metrics.find(m => m.id === ref || m.name.toLowerCase() === q || (m.synonyms ?? []).some(x => x.toLowerCase() === q))
   },
 
   /** Query a governed metric from the metric library (definition enforced, not re-derived by the model). */
-  async queryMetric({ datasourceId, sessionId, metric: ref, grain, dimensions = [], range, from, to, filters = [], limit, title, source = 'agent', actor, chart, maxRows, confirmScan }) {
-    const ds = this.datasourceForSession(sessionId, datasourceId)
+  async queryMetric({ datasourceId, sessionId, queryScope, slsScope, metric: ref, grain, dimensions = [], range, from, to, filters = [], limit, title, source = 'agent', actor, chart, maxRows, confirmScan }) {
+    const ds = this.scopedDatasource(this.datasourceForSession(sessionId, datasourceId), queryScope ?? slsScope, sessionId, actor)
     const metric = this.findMetric(ds, ref)
     if (!metric) {
-      const all = this.knowledgeFor(ds.id).metrics
+      const all = this.getKnowledge(ds.id, this.queryScopeOf(ds)).metrics
       throw new UserError('nl2sql/unknown-metric', `指标库中没有「${ref}」。${all.length ? `可用指标：${all.map(m => m.name).join('、')}` : '指标库为空，请先在「业务知识 → 指标库」中定义。'}`)
     }
     if (metric.dimensions?.length && dimensions.length) {
@@ -351,7 +391,7 @@ export const methods = {
     const built = buildMetricSql({ metric, dialect: ds.type ?? 'mysql', grain, dimensions, range, from, to, filters, limit: limit ?? 1000, now: new Date() })
     if (built.error) throw new UserError('nl2sql/invalid', built.error)
     const ch = chart ?? (grain ? { type: dimensions.length ? 'line' : 'area', x: '时间', y: [metric.name], ...(dimensions.length ? { series: dimensions[0] } : {}) } : dimensions.length ? { type: 'bar', x: dimensions[0], y: [metric.name] } : { type: 'kpi', y: [metric.name] })
-    const result = await this.runQuery({ governed: true, sql: built.sql, datasourceId: ds.id, sessionId, title: title || `${metric.name}${grain ? ` · 按${{ day: '天', week: '周', month: '月', hour: '小时', year: '年' }[grain] ?? grain}` : ''}${dimensions.length ? ` · 按${dimensions.join('、')}` : ''}`, chart: ch, source, actor, useCache: true, ...(maxRows ? { maxRows } : {}), ...(confirmScan ? { confirmScan: true } : {}) })
+    const result = await this.runQuery({ governed: true, sql: built.sql, datasourceId: ds.id, sessionId, ...this.scopeFields(ds), title: title || `${metric.name}${grain ? ` · 按${{ day: '天', week: '周', month: '月', hour: '小时', year: '年' }[grain] ?? grain}` : ''}${dimensions.length ? ` · 按${dimensions.join('、')}` : ''}`, chart: ch, source, actor, useCache: true, ...(maxRows ? { maxRows } : {}), ...(confirmScan ? { confirmScan: true } : {}) })
     return { ...result, metric: { id: metric.id, name: metric.name, unit: metric.unit, expression: metric.expression } }
   },
 
@@ -361,8 +401,8 @@ export const methods = {
   async drill({ resultId, mode, xValue, xColumn, dimension, sessionId, actor, source = 'ui' }) {
     const r = this.lookupResult(resultId)
     if (!r) throw new UserError('nl2sql/result-expired', '结果已过期，请重新查询')
-    const ds = this.requireDatasource(r.datasourceId)
     this.assertResultAccess(r, actor ?? this.actorFor(sessionId))
+    const ds = this.originalDatasource(r)
     const dialect = ds.type ?? 'mysql'
     // Drill from the user-visible SQL; row-level rules are re-applied by runQuery.
     const base = r.baseSql ?? r.sql
@@ -377,14 +417,14 @@ export const methods = {
     const label = xValue === undefined ? '' : `${x}=${xValue}`
     const title = mode === 'detail' ? `${r.title || '明细'} · ${label} 明细` : `${r.title || '拆分'}${label ? ` · ${label}` : ''} · 按${dimension}`
     if (mode === 'detail') this.assertCanWriteSql(actor ?? this.actorFor(sessionId), '查看明细数据')
-    return this.runQuery({ governed: true, sql: built.sql, datasourceId: ds.id, sessionId, title, source, actor, chart: mode === 'detail' ? { type: 'table' } : { type: 'bar', x: built.label ?? dimension, ...(built.measures?.length ? { y: built.measures.slice(0, 1) } : {}) } })
+    return this.runQuery({ governed: true, sql: built.sql, datasourceId: ds.id, sessionId, ...this.scopeFields(ds), title, source, actor, chart: mode === 'detail' ? { type: 'table' } : { type: 'bar', x: built.label ?? dimension, ...(built.measures?.length ? { y: built.measures.slice(0, 1) } : {}) } })
   },
 
   /** Columns of the tables a result reads that make sense as breakdown dimensions. */
   async drillDimensions(resultId) {
     const r = this.lookupResult(resultId)
     if (!r) throw new UserError('nl2sql/result-expired', '结果已过期，请重新查询')
-    const ds = this.requireDatasource(r.datasourceId)
+    const ds = this.originalDatasource(r)
     const schema = await this.visibleSchema(ds)
     const refs = referencedTables(r.baseSql ?? r.sql, schema.tables, { dialect: ds.type ?? 'mysql' })
     const out = []
@@ -410,8 +450,8 @@ export const methods = {
   async explainChange({ resultId, current, baseline, dimensions, measure, sessionId, actor }) {
     const r = this.lookupResult(resultId)
     if (!r) throw new UserError('nl2sql/result-expired', '结果已过期，请重新查询')
-    const ds = this.requireDatasource(r.datasourceId)
     this.assertResultAccess(r, actor ?? this.actorFor(sessionId))
+    const ds = this.originalDatasource(r)
     const dialect = ds.type ?? 'mysql'
     const parsed = parseSelect(r.baseSql ?? r.sql, { dialect })
     if (!parsed) throw new UserError('nl2sql/invalid', '这个查询结构太复杂（UNION / 无 FROM），无法自动归因')
@@ -434,7 +474,7 @@ export const methods = {
       const built = buildAttributionSql({ dialect, from: parsed.from, where: parsed.where, timeExpr, measureExpr: measureItem.expr, dimension: quoteName(dim, dialect), current: cur, baseline: base, limit: 200 })
       if (built.error) { results.push({ dimension: dim, error: built.error }); continue }
       try {
-        const res = await this.runQuery({ governed: true, sql: built.sql, datasourceId: ds.id, sessionId, title: `归因 · ${dim}`, source: sessionId ? 'agent' : 'ui', actor, useCache: true, confirmScan: true })
+        const res = await this.runQuery({ governed: true, sql: built.sql, datasourceId: ds.id, sessionId, ...this.scopeFields(ds), title: `归因 · ${dim}`, source: sessionId ? 'agent' : 'ui', actor, useCache: true, confirmScan: true })
         const rows = res.rows.map(row => ({ dim: row[0], period: row[1], value: row[2] === null ? 0 : Number(row[2]) }))
         const attribution = computeAttribution(rows, { additive })
         results.push({ dimension: dim, attribution })

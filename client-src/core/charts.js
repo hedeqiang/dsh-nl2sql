@@ -227,6 +227,7 @@
     /** One rendered result: chart switcher, chart/table, SQL and actions. */
     function ResultView({ result: initialResult, t, compact, onPinned, hideSql, question, onFeedback, embedded }) {
       const [result, setResult] = useState(initialResult)
+      const scope = recordScope(result)
       useEffect(() => { setResult(initialResult) }, [initialResult])
       const [type, setType] = useState(result.chart?.type ?? 'table')
       const [showSql, setShowSql] = useState(false)
@@ -248,7 +249,7 @@
         if (ratingBusy.current) return
         ratingBusy.current = true
         try {
-          await call('submitFeedback', { resultId: result.resultId, rating: value, comment, question, sql: result.baseSql ?? result.sql, datasourceId: result.datasourceId, title: result.title, sessionId: onFeedback?.sessionId })
+          await call('submitFeedback', { resultId: result.resultId, rating: value, comment, question, sql: result.baseSql ?? result.sql, datasourceId: result.datasourceId, ...scopeFields(scope), title: result.title, sessionId: onFeedback?.sessionId })
           setRated(value)
           setRating(null)
           if (value === 'down') onFeedback?.down?.(comment)
@@ -264,7 +265,7 @@
       const pin = () => runPin(async () => {
         if (pinned) return
         try {
-          await call('pinWidget', { title: result.title || result.sql.slice(0, 60), sql: result.sql, datasourceId: result.datasourceId, chart })
+          await call('pinWidget', { title: result.title || result.sql.slice(0, 60), sql: result.sql, datasourceId: result.datasourceId, originalResultId: result.resultId, ...scopeFields(scope), chart })
           setPinned(true)
           onPinned?.()
         } catch (e) {
@@ -276,7 +277,7 @@
         const q = await promptDialog({ title: t('kb.examplePrompt'), value: question || result.title || '' })
         if (!q) return
         try {
-          await call('saveKnowledgeItem', { datasourceId: result.datasourceId, kind: 'example', item: { question: q, sql: result.sql } })
+          await call('saveKnowledgeItem', { datasourceId: result.datasourceId, kind: 'example', item: { question: q, sql: result.sql, ...scopeFields(scope) } })
           setSavedExample(true)
         } catch (e) {
           notifyError(e)
@@ -285,7 +286,7 @@
       const rerun = async (confirmScan) => {
         setRunning(true); setEditError(null)
         try {
-          const next = await call('runQuery', { sql: editing, datasourceId: result.datasourceId, sessionId: onFeedback?.sessionId, title: result.title, confirmScan })
+          const next = await call('runQuery', { sql: editing, datasourceId: result.datasourceId, originalResultId: result.resultId, ...scopeFields(scope), sessionId: onFeedback?.sessionId, title: result.title, confirmScan })
           setResult(next); setEditing(null)
         } catch (e) {
           if (e.code === 'nl2sql/scan-guard' && await confirmDialog({ title: t('sql.confirmScan'), message: e.message })) return rerun(true)
@@ -350,6 +351,7 @@
           h('span', { className: 'n2s-grow' }),
           result.resultId && h(ResultLauncher, { t, result, sessionId: onFeedback?.sessionId }),
           chartPicker),
+        scopePath(scope) && h('div', { className: 'n2s-muted n2s-small', style: { overflowWrap: 'anywhere' } }, scopeSummary(t, scope)),
         body,
         ...extend.resultPanels.map((C, k) => h(C, { key: `rp${k}`, t, result })),
         h('div', { className: 'n2s-result-foot' },
@@ -366,7 +368,7 @@
           h(Dropdown, { label: t('result.more'), trigger: { content: Icon.more() }, items: moreItems })),
         rating === 'down' && h(FeedbackForm, { t, onCancel: () => setRating(null), onSubmit: (comment) => rate('down', comment) }),
         rated && h('div', { className: 'n2s-notice', role: 'status' }, rated === 'up' ? t('fb.thanksUp') : t('fb.thanksDown')),
-        sending && h(SendDialog, { t, initial: { title: result.title || t('tool.query'), text: question ? `> ${question}` : '', resultIds: [result.resultId] }, onClose: () => setSending(false) }),
+        sending && h(SendDialog, { t, initial: { title: result.title || t('tool.query'), text: question ? `> ${question}` : '', resultIds: [result.resultId], captions: [shareCaption(t, result)] }, onClose: () => setSending(false) }),
         showSql && editing === null && h('div', { style: { position: 'relative' } },
           inChat && h('div', { className: 'n2s-muted n2s-small' }, fmt(t, 'result.elapsed', { ms: result.elapsedMs })),
           h('pre', { className: 'n2s-code', style: { paddingRight: 72 } }, prettySql(result.sql)),

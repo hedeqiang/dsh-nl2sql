@@ -39,6 +39,8 @@ import { readFileSync } from 'node:fs'
 import { DIALECTS } from '../drivers.js'
 import { admitSql } from '../sql-guard.js'
 import { checkAccess } from '../policy.js'
+import { checkScopeSql } from './scope-sql.js'
+import { QUERY_SCOPE_PARAM } from './scope-tool.js'
 import { UserError, callContext, clampInt, newId, oneOf, requireText, summarize } from './shared.js'
 
 export const MCP_DEFAULT_PORT = 47860
@@ -150,7 +152,7 @@ const S = {
   arr: (items) => ({ type: 'array', items }), obj: (properties, required = []) => ({ type: 'object', properties, required }),
 }
 const RESULT_SCHEMA = S.obj({
-  resultId: S.str, datasource: S.str, title: S.str, sql: S.str,
+  resultId: S.str, datasource: S.str, queryScope: QUERY_SCOPE_PARAM, title: S.str, sql: S.str,
   columns: S.arr(S.obj({ name: S.str, kind: S.str, masked: S.bool }, ['name'])),
   rowCount: S.int, truncated: S.bool, elapsedMs: S.num, privacy: { type: 'string', enum: ['none', 'summary', 'rows'] },
   rows: S.arr({ type: 'array' }), rowsReturned: S.int, summary: S.arr({ type: 'object' }), note: S.str,
@@ -318,7 +320,7 @@ export function toolDefs(service) {
     })
   }
   if (typeof service.reconcile === 'function') {
-    const side = (d) => ({ type: 'object', description: d, properties: { sql: { type: 'string', description: 'One read-only SQL statement in that data source\'s dialect.' }, datasource: DS_PARAM }, required: ['sql'], additionalProperties: false })
+    const side = (d) => ({ type: 'object', description: d, properties: { sql: { type: 'string', description: 'One read-only SQL statement in that data source\'s dialect.' }, datasource: DS_PARAM, queryScope: QUERY_SCOPE_PARAM }, required: ['sql'], additionalProperties: false })
     const pair = { type: 'array', items: { type: 'object', properties: { left: { type: 'string' }, right: { type: 'string' }, tolerance: { type: 'number' }, relative: { type: 'boolean' } }, required: ['left'], additionalProperties: false } }
     defs.push({
       name: 'reconcile',
@@ -347,6 +349,7 @@ export function toolDefs(service) {
       inputSchema: { type: 'object', properties: { resultId: { type: 'string' }, horizon: { type: 'integer', minimum: 1, maximum: 90 } }, required: ['resultId'], additionalProperties: true },
     })
   }
+  for (const d of defs) if (d.inputSchema.properties.datasource) d.inputSchema.properties.queryScope = QUERY_SCOPE_PARAM
   return defs.map(({ idempotent, ...d }) => ({ ...d, annotations: ann(d.title, { idempotent: idempotent !== false }), ...(OUTPUT_SCHEMAS[d.name] ? { outputSchema: OUTPUT_SCHEMAS[d.name] } : {}) }))
 }
 
@@ -628,6 +631,7 @@ export const methods = {
     const view = {
       resultId: result.resultId,
       datasource: result.datasourceName,
+      queryScope: result.queryScope,
       title: result.title || undefined,
       sql: result.sql,
       columns: result.columns.map(c => ({ name: c.name, kind: c.kind, ...(c.masked ? { masked: true } : {}) })),
@@ -668,6 +672,7 @@ export const methods = {
     const a = args && typeof args === 'object' ? args : {}
     const source = 'mcp'
     const log = ctx.log ?? (() => {})
+    const scoped = () => this.scopedDatasource(this.mcpDatasource(actor, a.datasource), a.queryScope, undefined, actor)
     switch (name) {
       case 'list_datasources':
         return {
@@ -677,7 +682,7 @@ export const methods = {
           })),
         }
       case 'get_schema': {
-        const ds = this.mcpDatasource(actor, a.datasource)
+        const ds = scoped()
         const schema = await this.visibleSchema(ds)
         const tables = Array.isArray(a.tables) ? a.tables.map(String).slice(0, 50) : undefined
         return { datasource: ds.name, tableCount: schema.tables.length, text: this.mcpSchemaText(schema, ds, tables, typeof a.question === 'string' ? a.question : undefined) }
@@ -686,18 +691,18 @@ export const methods = {
         if (typeof a.sql !== 'string' || !a.sql.trim()) throw new UserError('nl2sql/invalid', '`sql` is required')
         const ds = this.mcpDatasource(actor, a.datasource)
         ctx.ds = ds
-        const r = await this.runQuery({ sql: a.sql, datasourceId: ds.id, title: typeof a.title === 'string' ? a.title : '', source, actor, confirmScan: Boolean(a.confirmScan) })
+        const r = await this.runQuery({ sql: a.sql, datasourceId: ds.id, queryScope: a.queryScope, title: typeof a.title === 'string' ? a.title : '', source, actor, confirmScan: Boolean(a.confirmScan) })
         return this.mcpResultView(r)
       }
       case 'query_metric': {
         const ds = this.mcpDatasource(actor, a.datasource)
         ctx.ds = ds
-        const r = await this.queryMetric({ metric: a.metric, grain: a.grain, dimensions: Array.isArray(a.dimensions) ? a.dimensions : [], range: a.range, from: a.from, to: a.to, filters: Array.isArray(a.filters) ? a.filters : [], title: a.title, datasourceId: ds.id, source, actor })
+        const r = await this.queryMetric({ metric: a.metric, grain: a.grain, dimensions: Array.isArray(a.dimensions) ? a.dimensions : [], range: a.range, from: a.from, to: a.to, filters: Array.isArray(a.filters) ? a.filters : [], title: a.title, datasourceId: ds.id, queryScope: a.queryScope, source, actor })
         return { ...this.mcpResultView(r), metric: r.metric }
       }
       case 'search_knowledge': {
-        const ds = this.mcpDatasource(actor, a.datasource)
-        return jsonSafe({ datasource: ds.name, ...this.searchKnowledge(ds.id, String(a.question ?? '')) })
+        const ds = scoped()
+        return jsonSafe({ datasource: ds.name, ...this.searchKnowledge(ds.id, String(a.question ?? ''), 5, ds) })
       }
       case 'drill': {
         if (!['breakdown', 'detail'].includes(a.mode)) throw new UserError('nl2sql/invalid', 'mode must be breakdown or detail')
@@ -709,7 +714,7 @@ export const methods = {
         return jsonSafe({ summary: r.summary, current: r.current, baseline: r.baseline, measure: r.measure, additive: r.additive, dimensions: r.dimensions.slice(0, 8).map(d => (d.attribution ? { dimension: d.dimension, concentration: Number(d.attribution.concentration?.toFixed?.(2) ?? d.attribution.concentration), total: d.attribution.total, top: d.attribution.items.slice(0, 5) } : { dimension: d.dimension, error: d.error })) })
       }
       case 'list_metrics': {
-        const ds = this.mcpDatasource(actor, a.datasource)
+        const ds = scoped()
         return { datasource: ds.name, metrics: this.mcpMetrics(ds) }
       }
       case 'list_dashboards':
@@ -728,7 +733,7 @@ export const methods = {
           if (ctx.signal?.aborted) break
           ctx.phase?.('widget', { title: w.title, index: results.length + 1, total: Math.min(widgets.length, 12) })
           try {
-            const r = await this.runQuery({ governed: true, sql: w.sql, datasourceId: ds.id, title: `${d.name} · ${w.title}`, chart: w.chart, source, confirmScan: true, filters: filters ?? d.filters ?? [], useCache: true, actor })
+            const r = await this.runQuery({ governed: true, sql: w.sql, datasourceId: ds.id, queryScope: w.queryScope ?? w.slsScope, title: `${d.name} · ${w.title}`, chart: w.chart, source, confirmScan: true, filters: filters ?? d.filters ?? [], useCache: true, actor })
             results.push({ widgetId: w.id, title: w.title, ok: true, result: this.mcpResultView(r) })
           } catch (error) {
             if (error.code === 'query/cancelled') throw error
@@ -739,8 +744,8 @@ export const methods = {
       }
       case 'data_freshness': {
         if (typeof this.freshnessFor !== 'function') throw new RpcError(-32602, `Unknown tool: ${name}`)
-        const ds = this.mcpDatasource(actor, a.datasource)
-        const view = await this.freshnessFor({ datasourceId: ds.id, refresh: Boolean(a.refresh) })
+        const ds = scoped()
+        const view = await this.freshnessFor({ datasourceId: ds.id, queryScope: ds.queryScope, refresh: Boolean(a.refresh), actor })
         const schema = await this.cachedVisibleSchema(ds)
         const visible = schema ? new Set(schema.tables.map(t => t.name)) : null
         const only = Array.isArray(a.tables) ? new Set(a.tables.map(String)) : null
@@ -754,7 +759,7 @@ export const methods = {
       case 'reconcile': {
         if (typeof this.reconcile !== 'function') throw new RpcError(-32602, `Unknown tool: ${name}`)
         this.assertCanWriteSql(actor, 'write reconciliation SQL')
-        const sideOf = (s) => ({ sql: s?.sql, datasourceId: this.mcpDatasource(actor, s?.datasource).id })
+        const sideOf = (s) => ({ sql: s?.sql, datasourceId: this.mcpDatasource(actor, s?.datasource).id, queryScope: s?.queryScope })
         const out = await this.reconcile({ left: sideOf(a.left), right: sideOf(a.right), keys: a.keys, compare: a.compare ?? [], title: a.title, actor, source })
         const privacy = [out.left.datasourceId, out.right.datasourceId].map(id => this.settingsFor(this.findDatasource(id)).resultToModel)
         return jsonSafe({
@@ -781,14 +786,19 @@ export const methods = {
   },
 
   mcpMetrics(ds) {
-    return this.knowledgeFor(ds.id).metrics.map(m => jsonSafe({ id: m.id, name: m.name, expression: m.expression, table: m.table || undefined, filter: m.filter || undefined, timeColumn: m.timeColumn || undefined, unit: m.unit || undefined, description: m.description || undefined, dimensions: m.dimensions ?? [], synonyms: m.synonyms ?? [] }))
+    return this.knowledgeFor(ds.id, ds).metrics.map(m => jsonSafe({ id: m.id, name: m.name, expression: m.expression, table: m.table || undefined, filter: m.filter || undefined, timeColumn: m.timeColumn || undefined, unit: m.unit || undefined, description: m.description || undefined, dimensions: m.dimensions ?? [], synonyms: m.synonyms ?? [] }))
   },
 
   /** Dashboards with only the widgets this actor may see; dashboards with no visible widget are hidden for scoped tokens. */
   mcpDashboards(actor) {
     const visible = new Set(this.mcpVisibleDatasources(actor).map(d => d.id))
     return (this.state.dashboards ?? []).map(d => {
-      const widgets = d.widgets.filter(w => visible.has(w.datasourceId)).map(w => ({ id: w.id, title: w.title, datasource: this.findDatasource(w.datasourceId)?.name ?? w.datasourceId, chart: w.chart?.type ?? 'table' }))
+      const widgets = d.widgets.filter(w => {
+        if (!visible.has(w.datasourceId)) return false
+        if (!this.mcpScoped(actor)) return true
+        try { this.resolveQueryScope(this.requireDatasource(w.datasourceId), w.queryScope ?? w.slsScope, undefined, actor); return true }
+        catch { return false }
+      }).map(w => ({ id: w.id, title: w.title, datasource: this.findDatasource(w.datasourceId)?.name ?? w.datasourceId, queryScope: w.queryScope ?? w.slsScope, chart: w.chart?.type ?? 'table' }))
       return { id: d.id, name: d.name, description: d.description || undefined, widgets, filters: d.filters ?? [], hiddenWidgets: d.widgets.length - widgets.length }
     }).filter(d => !this.mcpScoped(actor) || d.widgets.length).map(({ hiddenWidgets: _h, ...d }) => jsonSafe(d))
   },
@@ -802,13 +812,14 @@ export const methods = {
   /** explain_sql: admission + policy + row rules + EXPLAIN, never rows. Reuses service.explain()'s driver facility. */
   async mcpExplainSql(a, actor) {
     if (typeof a.sql !== 'string' || !a.sql.trim()) throw new UserError('nl2sql/invalid', '`sql` is required')
-    const ds = this.mcpDatasource(actor, a.datasource)
+    const ds = this.scopedDatasource(this.mcpDatasource(actor, a.datasource), a.queryScope, undefined, actor)
     const dialect = ds.type ?? 'mysql'
     const out = { datasource: ds.name, dialect, admitted: false }
     let admitted
-    try { admitted = admitSql(a.sql, { dialect }) } catch (error) { return { ...out, refusal: error.message } }
+    try { admitted = admitSql(a.sql, { dialect }); checkScopeSql(ds, admitted.sql) } catch (error) { return { ...out, refusal: error.message } }
     if (actor?.role === 'viewer' && !this.isVerifiedExample(ds, a.sql)) return { ...out, refusal: 'viewer tokens can only run governed SQL (metrics, verified examples, dashboards)' }
-    const schema = await this.analyzeSchema(ds.id)
+    const schema = await this.analyzeSchema(ds.id, this.scopeFields(ds))
+    this.checkIndexScope(ds, admitted.sql, schema, actor)
     const denied = checkAccess(admitted.sql, this.policyFor(ds), schema, admitted.head, { dialect })
     if (denied) return { ...out, refusal: denied }
     const rules = this.rowRulesFor(actor, ds)
@@ -887,7 +898,7 @@ export const methods = {
     m = /^nl2sql:\/\/datasource\/([^/]+)\/(schema|knowledge|metrics|freshness|table\/(.+))$/.exec(uri)
     if (!m) throw notFound()
     let ds
-    try { ds = this.mcpDatasource(actor, decodeURIComponent(m[1])) } catch { throw notFound() }
+    try { ds = this.scopedDatasource(this.mcpDatasource(actor, decodeURIComponent(m[1])), undefined, undefined, actor) } catch { throw notFound() }
     const kind = m[2].startsWith('table/') ? 'table' : m[2]
     if (kind === 'metrics') return json({ datasource: ds.name, metrics: this.mcpMetrics(ds) })
     if (kind === 'freshness') {
@@ -903,7 +914,7 @@ export const methods = {
 
   /** Knowledge filtered to what the token may see: notes only for visible tables / columns; viewers see examples (governed SQL). */
   mcpKnowledge(ds, schema, _actor) {
-    const k = this.knowledgeFor(ds.id)
+    const k = this.knowledgeFor(ds.id, ds)
     const visible = new Map(schema.tables.map(t => [t.name, new Set(t.columns.map(c => c.name))]))
     const notes = Object.fromEntries(Object.entries(k.notes ?? {}).filter(([key]) => {
       if (visible.has(key)) return true

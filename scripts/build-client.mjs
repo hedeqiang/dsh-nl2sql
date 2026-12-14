@@ -63,6 +63,9 @@ export const SECTIONS = [
   'pages/dashboard-switcher.js',
 
   // host: UI contributed to the DSH conversation (composer control, tool views)
+  'host/sls-picker.js',
+  'host/scope-locale.js',
+  'host/scope-picker.js',
   'host/composer-selector.js',
   'host/tool-views.js',
 

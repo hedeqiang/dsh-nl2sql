@@ -22,6 +22,7 @@ import { UserError, lastDailySlot, newId } from './shared.js'
 // enabled: scheduled checks + notifications + the agent tool; showInUi: warning bars under results and the schema panel.
 export const FRESHNESS_DEFAULTS = { enabled: true, showInUi: true, intervalMin: 30, staleHours: 24, overrides: {}, channelId: null }
 export const QUALITY_DEFAULTS = { enabled: false, time: '06:30', channelId: null, dropPoints: 10, maxTableRows: 5000000, maxTables: 60 }
+const FRESHNESS_PER_SOURCE = 100
 const DATE_TYPES = new Set(['date', 'datetime', 'timestamp', 'timestamptz'])
 const NUM_TYPES = new Set(['tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint', 'decimal', 'numeric', 'float', 'double', 'real'])
 /** Time columns that legitimately point at the future or are not "data arrival" times. */
@@ -50,6 +51,12 @@ export function pickTimeColumn(table, dialect) {
     return 6
   }
   return [...cands].sort((a, b) => rank(a) - rank(b))[0]
+}
+
+function scopedTimeColumn(ds, table) {
+  const selected = ds.type === 'elasticsearch' && ds.queryScope?.timeField
+  if (!selected) return pickTimeColumn(table, ds.type)
+  return table.columns.find(c => c.name === selected && !c.roles?.includes('sensitive'))
 }
 
 /** Whether the column is the first column of some index (MAX can use it). */
@@ -310,6 +317,40 @@ export const methods = {
 
   // ---------------------------------------------------------------- freshness
 
+  // Index metadata is shared across time windows. MAX(time) and quality
+  // measurements additionally depend on the selected field and time window.
+  freshnessKey(ds) {
+    const key = this.schemaKey(ds)
+    if (ds.type !== 'sls' && ds.type !== 'elasticsearch') return key
+    const scope = this.queryScopeOf(ds)
+    const base = this.queryScopeOf(this.requireDatasource(ds.id))
+    return key === ds.id && scope?.lookbackMinutes === base?.lookbackMinutes && scope?.timeField === base?.timeField
+      ? ds.id : `${key}:${JSON.stringify([scope?.timeField, scope?.lookbackMinutes])}`
+  },
+
+  matchesHealthScope(ds, r) {
+    if (!this.matchesScope(ds, r)) return false
+    const saved = r.queryScope ?? r.slsScope
+    if (!saved) return this.freshnessKey(ds) === ds.id
+    const current = this.queryScopeOf(ds)
+    return current?.timeField === saved.timeField && current?.lookbackMinutes === saved.lookbackMinutes
+  },
+
+  freshnessBucket(ds, create = false) {
+    const key = this.freshnessKey(ds)
+    if (key === ds.id) {
+      const f = this.freshnessState()
+      return create ? (f[ds.id] ??= {}) : f[ds.id]
+    }
+    if (!create) return this.slsFreshness?.get(ds.id)?.get(key)
+    this.slsFreshness ??= new Map()
+    if (!this.slsFreshness.has(ds.id)) this.slsFreshness.set(ds.id, new Map())
+    const cache = this.slsFreshness.get(ds.id)
+    if (!cache.has(key)) cache.set(key, {})
+    if (cache.size > FRESHNESS_PER_SOURCE) cache.delete(cache.keys().next().value)
+    return cache.get(key)
+  },
+
   /**
    * Run MAX(time) for the given tables of `ds` (visible schema). Returns { [table]: entry }.
    * Unrestricted callers batch tables into UNION ALL statements (one audit line per batch,
@@ -318,10 +359,10 @@ export const methods = {
   async measureFreshness(ds, tables, { actor, sessionId } = {}) {
     const dialect = ds.type ?? 'mysql'
     const out = {}
-    const items = tables.map(t => ({ table: t.name, column: pickTimeColumn(t, dialect)?.name, indexed: false, t })).filter(x => x.column)
+    const items = tables.map(t => ({ table: t.name, column: scopedTimeColumn(ds, t)?.name, indexed: false, t })).filter(x => x.column)
     for (const x of items) x.indexed = isIndexed(x.t, x.column)
     const restricted = Boolean(actor && actor.kind !== 'owner' && (this.rowRulesFor(actor, ds).length || actor.role === 'viewer'))
-    const run = (sql, title, confirmScan) => this.runQuery({ sql, datasourceId: ds.id, title, source: 'freshness', actor, sessionId, confirmScan, governed: true })
+    const run = (sql, title, confirmScan) => this.runQuery({ sql, datasourceId: ds.id, ...this.scopeFields(ds), title, source: 'freshness', actor, sessionId, confirmScan, governed: true })
     const record = (x, value, error) => {
       const checkedAt = Date.now()
       const latestAt = error ? null : parseTime(value)
@@ -353,18 +394,21 @@ export const methods = {
 
   /** Refresh stored freshness of one data source (all or some tables) and notify episodes. */
   async refreshFreshness(ds, { tables: only, notify = true } = {}) {
-    const schema = await this.cachedVisibleSchema(ds)
+    const base = this.requireDatasource(ds.id)
+    const key = this.freshnessKey(ds)
+    const schema = await this.cachedVisibleSchema(ds) ?? (key !== ds.id ? await this.visibleSchema(ds) : undefined)
     if (!schema) return {}
     const f = this.freshnessState()
     const wanted = only?.length ? schema.tables.filter(t => only.includes(t.name)) : schema.tables
     const measured = await this.measureFreshness(ds, wanted.slice(0, 300))
-    const store = (f[ds.id] ??= {})
+    if (this.findDatasource(ds.id) !== base) return {}
+    const store = this.freshnessBucket(ds, true)
     // Tables gone from the schema (or without a time column now) drop out on a full refresh.
     if (!only?.length) for (const k of Object.keys(store)) if (!measured[k]) delete store[k]
     const changes = []
     for (const [table, m] of Object.entries(measured)) {
       const prev = store[table]
-      const thresholdHours = thresholdFor(f.settings, ds.id, table)
+      const thresholdHours = thresholdFor(f.settings, key, table)
       const stale = freshnessStatus(m, thresholdHours) === 'stale'
       const entry = { ...m, thresholdHours, stale }
       if (m.error && prev?.stale) {
@@ -379,8 +423,10 @@ export const methods = {
       }
       store[table] = entry
     }
-    if (notify && changes.length) await this.notifyFreshness(ds, changes)
-    await this.save()
+    if (key === ds.id) {
+      if (notify && changes.length) await this.notifyFreshness(ds, changes)
+      await this.save()
+    }
     return store
   },
 
@@ -391,7 +437,7 @@ export const methods = {
     for (const kind of ['stale', 'recovered']) {
       const list = changes.filter(c => c.kind === kind)
       if (!list.length) continue
-      const events = list.map(c => ({ id: newId('fe'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, table: c.table, column: c.entry.column, kind, latestAt: c.entry.latestAt, lagMinutes: c.entry.lagMinutes, thresholdHours: c.entry.thresholdHours }))
+      const events = list.map(c => ({ id: newId('fe'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, ...this.scopeFields(ds), table: c.table, column: c.entry.column, kind, latestAt: c.entry.latestAt, lagMinutes: c.entry.lagMinutes, thresholdHours: c.entry.thresholdHours }))
       let pushed = false
       let pushError
       if (channelId) {
@@ -418,24 +464,35 @@ export const methods = {
   /** Public view of the stored freshness of one data source. */
   freshnessView(ds, store) {
     const f = this.freshnessState()
+    const key = this.freshnessKey(ds)
     const tables = Object.entries(store ?? {}).map(([table, e]) => {
-      const thresholdHours = thresholdFor(f.settings, ds.id, table)
+      const thresholdHours = thresholdFor(f.settings, key, table)
       return { table, column: e.column, latestAt: e.latestAt, latestLocal: localStamp(e.latestAt), checkedAt: e.checkedAt, lagMinutes: e.lagMinutes, thresholdHours, status: freshnessStatus(e, thresholdHours), stale: freshnessStatus(e, thresholdHours) === 'stale', ...(e.future ? { future: true } : {}), ...(e.error ? { error: e.error } : {}), ...(e.staleSince ? { staleSince: e.staleSince } : {}) }
     }).sort((a, b) => (b.lagMinutes ?? -1) - (a.lagMinutes ?? -1))
     const checkedAt = tables.reduce((m, t) => Math.max(m, t.checkedAt ?? 0), 0) || null
-    return { datasourceId: ds.id, datasourceName: ds.name, analyzed: Boolean(ds.schemaAnalyzedAt), checkedAt, staleCount: tables.filter(t => t.stale).length, tables }
+    const analyzed = key === ds.id ? Boolean(ds.schemaAnalyzedAt) : this.schemas.has(this.schemaKey(ds))
+    return { datasourceId: ds.id, datasourceName: ds.name, ...this.scopeFields(ds), analyzed, checkedAt, staleCount: tables.filter(t => t.stale).length, tables }
   },
 
   /** RPC: stored freshness (computed on first use or when refresh); `sql` narrows to referenced tables. */
-  async freshnessFor({ datasourceId, refresh = false, sql, panel = false } = {}) {
-    const ds = this.requireDatasource(datasourceId ?? this.state.current)
+  async freshnessFor({ datasourceId, queryScope, slsScope, refresh = false, sql, panel = false, actor } = {}) {
+    const base = this.requireDatasource(datasourceId ?? this.state.current)
     const f = this.freshnessState()
     // Page panels (result bars, schema panel) ask with panel: true; when the feature or its
     // page display is off they get nothing and no query runs.
-    if (panel && (!f.settings.enabled || f.settings.showInUi === false)) return { datasourceId: ds.id, disabled: true, tables: [] }
-    let store = f[ds.id]
-    if (refresh || !store) {
-      if (refresh) store = await this.withJobLock(`freshness:${ds.id}`, () => this.refreshFreshness(ds))
+    const scope = queryScope ?? slsScope
+    if ((panel && (!f.settings.enabled || f.settings.showInUi === false)) || (!scope && this.missingDefaultScope(base))) return { datasourceId: base.id, disabled: true, tables: [] }
+    const ds = this.scopedDatasource(base, scope, undefined, actor)
+    if (actor && actor.kind !== 'owner' && (actor.role === 'viewer' || this.rowRulesFor(actor, ds).length)) {
+      const schema = await this.visibleSchema(ds, { actor })
+      const measured = await this.measureFreshness(ds, schema.tables.slice(0, 300), { actor })
+      return this.freshnessView(ds, measured)
+    }
+    const key = this.freshnessKey(ds)
+    let store = this.freshnessBucket(ds)
+    const expired = key !== ds.id && Object.values(store ?? {}).some(e => e.checkedAt <= Date.now() - 10 * 60000)
+    if (refresh || !store || expired) {
+      if (refresh) store = await this.withJobLock(`freshness:${key}`, () => this.refreshFreshness(ds))
       else store = await this.refreshFreshness(ds)
     }
     const view = this.freshnessView(ds, store)
@@ -450,8 +507,10 @@ export const methods = {
     return view
   },
 
-  freshnessEvents({ datasourceId, limit = 50 } = {}) {
-    return this.records.list('freshnessEvent', { ref: datasourceId || undefined, limit: Math.min(500, Number(limit) || 50) })
+  freshnessEvents({ datasourceId, queryScope, slsScope, limit = 50 } = {}) {
+    const scope = queryScope ?? slsScope
+    const ds = scope ? this.scopedDatasource(this.requireDatasource(datasourceId), scope) : null
+    return this.records.list('freshnessEvent', { ref: datasourceId || undefined, limit: Math.min(500, Number(limit) || 50), filter: ds ? r => this.matchesHealthScope(ds, r) : undefined })
   },
 
   /** Scheduler body: refresh every analyzed data source. */
@@ -460,7 +519,7 @@ export const methods = {
     f.lastRunAt = Date.now()
     const out = []
     for (const ds of this.state.datasources) {
-      if (!ds.schemaAnalyzedAt) continue
+      if (!ds.schemaAnalyzedAt || this.missingDefaultScope(ds)) continue
       try { await this.withJobLock(`freshness:${ds.id}`, () => this.refreshFreshness(ds)); out.push({ id: ds.id, ok: true }) } catch (error) { if (error.code !== 'nl2sql/busy') out.push({ id: ds.id, ok: false, error: error.message }) }
     }
     f.lastRun = { at: f.lastRunAt, ms: Date.now() - f.lastRunAt, results: out }
@@ -473,11 +532,11 @@ export const methods = {
    * stored values younger than 10 minutes; restricted actors (row rules, viewers) always
    * measure live under their own rules and nothing is stored.
    */
-  async freshnessForSession({ sessionId, datasource, tables }) {
-    const ds = this.datasourceForSession(sessionId, datasource)
+  async freshnessForSession({ sessionId, datasource, tables, queryScope, slsScope }) {
     const actor = this.actorFor(sessionId)
+    const ds = this.scopedDatasource(this.datasourceForSession(sessionId, datasource), queryScope ?? slsScope, sessionId, actor)
     this.assertAccess(actor, ds)
-    const schema = await this.visibleSchema(ds)
+    const schema = await this.visibleSchema(ds, { actor })
     const names = Array.isArray(tables) && tables.length ? tables.map(String) : null
     const pickTables = names ? schema.tables.filter(t => names.some(n => n.toLowerCase() === t.name.toLowerCase())) : schema.tables
     const unknown = names ? names.filter(n => !schema.tables.some(t => t.name.toLowerCase() === n.toLowerCase())) : []
@@ -487,23 +546,23 @@ export const methods = {
     if (restricted) {
       entries = await this.measureFreshness(ds, pickTables, { actor, sessionId })
     } else {
-      const store = f[ds.id] ?? {}
-      const old = pickTables.filter(t => pickTimeColumn(t, ds.type) && !(store[t.name]?.checkedAt > Date.now() - 10 * 60000))
+      const store = this.freshnessBucket(ds) ?? {}
+      const old = pickTables.filter(t => scopedTimeColumn(ds, t) && !(store[t.name]?.checkedAt > Date.now() - 10 * 60000))
       if (old.length) await this.refreshFreshness(ds, { tables: old.map(t => t.name) })
-      entries = f[ds.id] ?? {}
+      entries = this.freshnessBucket(ds) ?? {}
     }
     const now = Date.now()
     const rows = []
     for (const t of pickTables) {
       const e = entries[t.name]
       if (!e) { rows.push({ table: t.name, note: 'no time column; freshness unknown' }); continue }
-      const thresholdHours = thresholdFor(f.settings, ds.id, t.name)
+      const thresholdHours = thresholdFor(f.settings, this.freshnessKey(ds), t.name)
       const status = freshnessStatus(e, thresholdHours)
       rows.push({ table: t.name, column: e.column, latestAt: localStamp(e.latestAt), lag: e.latestAt === null ? null : lagText(e.lagMinutes), lagMinutes: e.lagMinutes, thresholdHours, status, ...(e.error ? { error: e.error } : {}), ...(e.future ? { note: 'latest timestamp is in the future' } : {}) })
     }
     const stale = rows.filter(r => r.status === 'stale' || r.status === 'warn')
     const warnings = stale.map(r => `⚠️ ${r.table} 最新数据停在${whenText(parseTime(r.latestAt), now)}（滞后 ${r.lag}）`)
-    return { datasource: ds.name, now: localStamp(now), tables: rows.slice(0, 100), ...(unknown.length ? { unknown } : {}), ...(warnings.length ? { warnings } : {}) }
+    return { datasource: ds.name, ...this.scopeFields(ds), now: localStamp(now), tables: rows.slice(0, 100), ...(unknown.length ? { unknown } : {}), ...(warnings.length ? { warnings } : {}) }
   },
 
   // ---------------------------------------------------------------- quality
@@ -530,7 +589,7 @@ export const methods = {
     const q = (c) => quoteIdent(c, dialect)
     const T = quoteName(t.name, dialect)
     const errors = []
-    const run = (sql) => this.runQuery({ sql, datasourceId: ds.id, title: `数据质量 · ${t.name}`, source: 'quality', confirmScan: true, governed: true })
+    const run = (sql) => this.runQuery({ sql, datasourceId: ds.id, ...this.scopeFields(ds), title: `数据质量 · ${t.name}`, source: 'quality', confirmScan: true, governed: true })
     const out = { table: t.name, rowsEstimate: t.rows ?? null, rowCount: null, nulls: [], duplicates: [], outliers: [], future: [], negatives: [], errors }
     if ((t.rows ?? 0) > settings.maxTableRows) {
       // Huge table: only a row count estimate from the schema, no scans.
@@ -620,28 +679,33 @@ export const methods = {
   },
 
   /** RPC: run the quality patrol for a data source (all or some tables) and store the run. */
-  async qualityScan({ datasourceId, tables, trigger = 'manual' } = {}) {
-    const ds = this.requireDatasource(datasourceId ?? this.state.current)
-    return this.withJobLock(`quality:${ds.id}`, async () => {
+  async qualityScan({ datasourceId, tables, trigger = 'manual', queryScope, slsScope } = {}) {
+    const base = this.requireDatasource(datasourceId ?? this.state.current)
+    const ds = this.scopedDatasource(base, queryScope ?? slsScope)
+    const key = this.freshnessKey(ds)
+    return this.withJobLock(`quality:${key}`, async () => {
       const schema = await this.visibleSchema(ds)
       const qs = this.qualityState()
       const settings = qs.settings
-      const fstore = this.freshnessState()[ds.id] ?? {}
+      const fstore = this.freshnessBucket(ds) ?? {}
       const fset = this.freshnessState().settings
       const list = (Array.isArray(tables) && tables.length ? schema.tables.filter(t => tables.includes(t.name)) : schema.tables).filter(t => t.type !== 'VIEW' || (Array.isArray(tables) && tables.length)).slice(0, settings.maxTables)
       const started = Date.now()
       const results = []
       for (const t of list) {
         const fe = fstore[t.name]
-        const freshness = fe ? { ...fe, thresholdHours: thresholdFor(fset, ds.id, t.name), stale: freshnessStatus(fe, thresholdFor(fset, ds.id, t.name)) === 'stale' } : undefined
+        const freshness = fe ? { ...fe, thresholdHours: thresholdFor(fset, key, t.name), stale: freshnessStatus(fe, thresholdFor(fset, key, t.name)) === 'stale' } : undefined
         try { results.push(await this.scanTableQuality(ds, t, { settings, freshness })) } catch (error) { results.push({ table: t.name, score: null, errors: [error.message], issues: [{ kind: 'error', deduct: 0, zh: `检查失败：${error.message}`, en: `Check failed: ${error.message}` }] }) }
       }
+      if (this.findDatasource(ds.id) !== base) throw new UserError('nl2sql/scope', '连接已更改，请重新执行数据质量检查。')
       const score = scoreDatasource(results)
-      const prev = qs.latest[ds.id]
+      const baseline = qs.latest[ds.id]
+      const prev = key === ds.id ? (baseline && this.matchesHealthScope(ds, baseline) ? baseline : undefined)
+        : this.records.list('qualityRun', { ref: ds.id, limit: 1, filter: r => !r.partial && this.matchesHealthScope(ds, r) })[0]
       const partial = Boolean(Array.isArray(tables) && tables.length)
-      const run = { id: newId('qr'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, trigger, partial, score, previousScore: prev?.score ?? null, durationMs: Date.now() - started, tableCount: results.length, issueCount: results.reduce((s, r) => s + (r.issues ?? []).filter(i => i.deduct > 0).length, 0), tables: results.sort((a, b) => (a.score ?? 101) - (b.score ?? 101)), summary: summarizeRun(results, score) }
+      const run = { id: newId('qr'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, ...this.scopeFields(ds), trigger, partial, score, previousScore: prev?.score ?? null, durationMs: Date.now() - started, tableCount: results.length, issueCount: results.reduce((s, r) => s + (r.issues ?? []).filter(i => i.deduct > 0).length, 0), tables: results.sort((a, b) => (a.score ?? 101) - (b.score ?? 101)), summary: summarizeRun(results, score) }
       // Score-drop push (full runs only).
-      if (!partial && prev?.score !== null && prev?.score !== undefined && score !== null && prev.score - score > settings.dropPoints && settings.channelId && this.state.channels.some(c => c.id === settings.channelId)) {
+      if (key === ds.id && !partial && prev?.score !== null && prev?.score !== undefined && score !== null && prev.score - score > settings.dropPoints && settings.channelId && this.state.channels.some(c => c.id === settings.channelId)) {
         const worst = results.filter(r => r.score !== null).slice(0, 5)
         const lines = worst.map(r => `- **${r.table}** ${r.score} 分：${(r.issues ?? []).filter(i => i.deduct > 0).slice(0, 2).map(i => i.zh).join('；') || '—'}`)
         try {
@@ -650,17 +714,20 @@ export const methods = {
         } catch (error) { run.pushError = error.message }
       }
       this.records.put('qualityRun', run)
-      if (!partial) qs.latest[ds.id] = { runId: run.id, at: run.at, score }
+      if (key === ds.id && !partial) qs.latest[ds.id] = { runId: run.id, at: run.at, score, ...this.scopeFields(ds) }
       await this.save()
       return run
     })
   },
 
   /** RPC: latest run (full detail) + score history of a data source. */
-  qualityResults({ datasourceId, limit = 30 } = {}) {
-    const ds = this.requireDatasource(datasourceId ?? this.state.current)
-    const runs = this.records.list('qualityRun', { ref: ds.id, limit: Math.min(200, Number(limit) || 30) })
-    return { datasourceId: ds.id, latest: runs[0] ?? null, history: runs.map(r => ({ id: r.id, at: r.at, score: r.score, partial: r.partial, trigger: r.trigger, tableCount: r.tableCount, issueCount: r.issueCount })) }
+  qualityResults({ datasourceId, queryScope, slsScope, limit = 30 } = {}) {
+    const base = this.requireDatasource(datasourceId ?? this.state.current)
+    const scope = queryScope ?? slsScope
+    if (!scope && this.missingDefaultScope(base)) return { datasourceId: base.id, latest: null, history: [] }
+    const ds = this.scopedDatasource(base, scope)
+    const runs = this.records.list('qualityRun', { ref: ds.id, limit: Math.min(200, Number(limit) || 30), filter: r => this.matchesHealthScope(ds, r) })
+    return { datasourceId: ds.id, ...this.scopeFields(ds), latest: runs[0] ?? null, history: runs.map(r => ({ id: r.id, at: r.at, score: r.score, partial: r.partial, trigger: r.trigger, tableCount: r.tableCount, issueCount: r.issueCount })) }
   },
 
   /** Daily patrol: every analyzed data source. */
@@ -670,7 +737,7 @@ export const methods = {
     await this.save()
     const out = []
     for (const ds of this.state.datasources) {
-      if (!ds.schemaAnalyzedAt) continue
+      if (!ds.schemaAnalyzedAt || this.missingDefaultScope(ds)) continue
       try { const r = await this.qualityScan({ datasourceId: ds.id, trigger: 'schedule' }); out.push({ id: ds.id, ok: true, score: r.score }) } catch (error) { if (error.code !== 'nl2sql/busy') out.push({ id: ds.id, ok: false, error: error.message }) }
     }
     return out
@@ -717,13 +784,13 @@ export const FEATURE = {
   rpc: (service) => ({
     freshnessFor: (p) => service.freshnessFor(p ?? {}),
     freshnessEvents: (p) => service.freshnessEvents(p ?? {}),
-    qualityScan: (p) => service.qualityScan({ datasourceId: p?.datasourceId, tables: p?.tables }),
+    qualityScan: (p) => service.qualityScan({ datasourceId: p?.datasourceId, tables: p?.tables, queryScope: p?.queryScope ?? p?.slsScope }),
     qualityResults: (p) => service.qualityResults(p ?? {}),
     healthSettings: () => service.healthSettings(),
     saveHealthSettings: (p) => service.saveHealthSettings(p ?? {}),
     healthStatus: () => service.healthStatus(),
   }),
-  tools: (ctx, service, { textBlock, DATASOURCE_PARAM }) => {
+  tools: (ctx, service, { textBlock, DATASOURCE_PARAM, SCOPE_PARAMS, scopeOverride }) => {
     ctx.tools.register({
       name: 'nl2sql_freshness',
       description: 'Data freshness of tables in the session data source: the latest timestamp (MAX of the table\'s main time column, e.g. created_at) and how far it lags behind now, plus the stale threshold and status (ok / warn / stale / empty). Call it for questions about recent periods (today, yesterday, this week, 最近, 今天, 昨天, 本周) with the tables you are going to query, and warn the user when data is stale.',
@@ -731,6 +798,7 @@ export const FEATURE = {
         type: 'object',
         properties: {
           datasource: DATASOURCE_PARAM,
+          ...SCOPE_PARAMS,
           tables: { type: 'array', items: { type: 'string' }, description: 'Tables to check (names as listed by nl2sql_schema). Omit for every table with a time column.' },
         },
         additionalProperties: false,
@@ -738,7 +806,7 @@ export const FEATURE = {
       output: {
         schema: { type: 'object' },
         render: (_args, value) => textBlock(JSON.stringify(value)),
-        presentationMeta: (_args, value) => JSON.parse(JSON.stringify({ freshness: { datasource: value.datasource, now: value.now, tables: (value.tables ?? []).slice(0, 30), warnings: value.warnings ?? [] } })),
+        presentationMeta: (_args, value) => JSON.parse(JSON.stringify({ freshness: { datasource: value.datasource, queryScope: value.queryScope, slsScope: value.slsScope, now: value.now, tables: (value.tables ?? []).slice(0, 30), warnings: value.warnings ?? [] } })),
       },
       isConcurrencySafe: () => true,
       timeoutMs: 300000,
@@ -746,7 +814,7 @@ export const FEATURE = {
       execute: async (args, exec) => {
         try {
           if (!service.freshnessState().settings.enabled) return { disabled: true, message: 'Data freshness checks are turned off by the administrator (Data Q&A → Manage → Data health). Answer without freshness warnings.' }
-          return await service.freshnessForSession({ sessionId: exec?.agent?.id, datasource: args?.datasource, tables: args?.tables })
+          return await service.freshnessForSession({ sessionId: exec?.agent?.id, datasource: args?.datasource, tables: args?.tables, queryScope: scopeOverride?.(args ?? {}) })
         } catch (error) {
           throw error instanceof UserError ? new Error(error.message) : error
         }

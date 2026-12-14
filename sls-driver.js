@@ -1,4 +1,4 @@
-/** One SLS data source is scoped to one Project and one Logstore. */
+/** A regional SLS connection shares a client across immutable query scopes. */
 import { createRequire } from 'node:module'
 import { DriverError } from './drivers.js'
 import { bareColumnName, parseSelect, quoteIdent } from './analysis.js'
@@ -70,20 +70,24 @@ async function request(fn, timeoutMs, signal) {
 }
 
 /** Optional picker, separate from querying so scoped keys need no list permissions. */
-export async function listSlsResources(conf) {
+export async function listSlsResources(conf, { firstPage = false } = {}) {
   const { client, sdk } = connect(conf)
   const project = conf.database && slsResource(conf.database, 'Project')
   const names = []
   const size = 100
+  const region = slsEndpoint(conf.host).split('.')[0].replace(/-intranet$/, '')
+  let offset = 0
   do {
-    const page = { offset: names.length, size }
+    const page = { offset, size }
     const body = await request(runtime => project
       ? client.listLogStoresWithOptions(project, new sdk.ListLogStoresRequest(page), {}, runtime)
       : client.listProjectWithOptions(new sdk.ListProjectRequest(page), {}, runtime), 15000)
-    const batch = project ? body.logstores : body.projects.map(p => p.projectName)
-    names.push(...batch)
-    if (!batch.length || names.length >= body.total || batch.length < size) break
-  } while (names.length < 5000)
+    const batch = project ? body.logstores ?? [] : body.projects ?? []
+    offset += batch.length
+    if (project) names.push(...batch)
+    else names.push(...batch.filter(p => !p.region || p.region === region).map(p => p.projectName))
+    if (firstPage || !batch.length || offset >= body.total || (body.total == null && batch.length < size)) break
+  } while (offset < 5000)
   return names
 }
 
@@ -124,6 +128,15 @@ export class SlsDriver {
 
   ident(name) { return quoteIdent(name, dialect) }
 
+  // Keep request routing local to this operation. Concurrent queries must not
+  // mutate the client-wide project, logstore or time window.
+  forScope({ project, logstore, lookbackMinutes }) {
+    if (this.project === project && this.logstore === logstore && this.lookbackMinutes === lookbackMinutes) return this
+    return Object.assign(Object.create(SlsDriver.prototype), this, {
+      project: slsResource(project, 'Project'), logstore: slsResource(logstore, 'Logstore'), lookbackMinutes,
+    })
+  }
+
   async test() {
     await this.introspect(15000)
     await this.query(`SELECT count(*) AS n FROM ${this.ident(this.logstore)} LIMIT 1`, { timeoutMs: 15000, maxRows: 1, minutes: 1 })
@@ -153,7 +166,7 @@ export class SlsDriver {
     const admitted = admitSql(sql, { dialect })
     const parsed = parseSelect(admitted.sql, { dialect })
     if (!parsed || !(parsed.from === this.ident(this.logstore) || parsed.from === this.logstore && /^[a-z_][a-z0-9_]*$/.test(this.logstore))) {
-      throw new DriverError('sls/sql', 'SLS 只支持单个已配置的 Logstore，请用 FROM "日志库名"，不加表别名')
+      throw new DriverError('sls/sql', 'SLS 只支持当前选择的 Logstore，请用 FROM "日志库名"，不加表别名')
     }
     return { ...admitted, select: parsed.select }
   }

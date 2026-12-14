@@ -8,18 +8,33 @@
     }
 
     function connectionSummary(t, type, info) {
+      if (type === 'sls' && info.tableCount === 0) return `${t('ds.slsRegionOk')} ${info.latencyMs} ms`
+      if ((type === 'mysql' || type === 'postgres') && info.tableCount === 0 && !info.database && info.warnings?.length) return `${t('scope.connectionOk')} ${info.latencyMs} ms`
       const engine = type === 'mysql' ? `MySQL ${info.version}` : info.version || typeLabel(t, type)
       const key = type === 'elasticsearch' ? 'ds.indexCount' : type === 'sls' ? 'ds.storeCount' : 'ds.tableCount'
       return fmt(t, 'ds.testOk', { version: engine, resources: fmt(t, key, { count: info.tableCount ?? '?' }), latency: info.latencyMs })
     }
 
-    function sourceLocation(t, ds) {
-      if (ds.type === 'sqlite') return t('up.localDesc')
-      if (ds.type === 'sls') return `${ds.host}/${ds.database}/${ds.logstore}`
-      return `${ds.host}:${ds.port}/${ds.database}${ds.schemas ? ` (${ds.schemas})` : ''}`
+    function slsScopePath(scope) {
+      return [scope?.project, scope?.logstore].filter(Boolean).join(' / ')
     }
 
-    function SourcesTab({ t, datasources }) {
+    function slsScopeSummary(t, scope) {
+      const name = slsScopePath(scope)
+      return name && scope.lookbackMinutes ? fmt(t, 'ask.slsScope', { name, minutes: scope.lookbackMinutes }) : name
+    }
+
+    function slsDefaultLocation(t, ds) {
+      return [ds.database, ds.logstore || t('ds.slsDynamic')].filter(Boolean).join(' / ')
+    }
+
+    function sourceLocation(t, ds) {
+      if (ds.type === 'sqlite') return t('up.localDesc')
+      if (ds.type === 'sls') return [ds.host, slsDefaultLocation(t, ds)].filter(Boolean).join(' · ')
+      return `${ds.host}:${ds.port}/${ds.database || t('scope.whenQuerying')}${ds.schemas ? ` (${ds.schemas})` : ''}`
+    }
+
+    function SourcesTab({ t, datasources, onBrowse }) {
       const [editing, setEditing] = useState(null)
       const [policyFor, setPolicyFor] = useState(null)
       const [tests, setTests] = useState({})
@@ -55,24 +70,26 @@
           fmt(t, 'ds.checkSummary', { done: finished.length, total: included.length, ok: finished.filter(r => r.ok).length, failed: finished.filter(r => !r.ok).length })),
         datasources.length > 0 && h('div', { className: 'n2s-list2 n2s-sources' }, datasources.map(ds => {
           const tr = tests[ds.id]
-          const policyOn = Boolean(ds.policy && (ds.policy.mode !== 'all' || ds.policy.hiddenColumns.length > 0 || ds.policy.maskedColumns.length > 0))
+          const policyOn = Boolean(ds.policy && (ds.policy.mode !== 'all' || ds.policy.hiddenColumns?.length || ds.policy.maskedColumns?.length))
+          const browseKind = { sls: 'sls', sqlite: 'tables', elasticsearch: 'indices' }[ds.type] ?? 'databases'
           const ok = tr ? tr.ok : ds.lastTestOk
           const writable = (tr ?? ds).readOnlyGrant === false
           const [tone, label] = tr?.busy ? ['conn', 'ds.testing'] : ok === false ? ['err', 'ds.statusFail']
             : !ok ? ['', 'ds.unchecked'] : writable ? ['warn', 'ds.statusWrite'] : ['ok', 'ds.statusOk']
           const version = (tr?.version || ds.serverVersion || '').replace(/^(PostgreSQL|Elasticsearch|SQLite) /, '').split(' ')[0]
           return h('div', { key: ds.id, className: 'n2s-list2-row' },
-            h(TypeTile, { type: ds.type }),
+            h(TypeTile, { type: ds.type ?? 'mysql' }),
             h('div', { className: 'n2s-grow', style: { minWidth: 0 } },
               h('div', { className: 'n2s-row', style: { gap: 6 } },
                 h('span', { className: 'n2s-list2-title' }, ds.name),
                 ds.current && h('span', { className: 'n2s-badge' }, t('ds.current')),
                 ds.needsSecret && h('button', { type: 'button', className: 'n2s-badge warn', style: { border: 0, cursor: 'pointer' }, title: t('ds.needsSecretHint'), onClick: () => setEditing(ds) }, t('ds.needsSecret')),
                 policyOn && h('span', { className: 'n2s-badge warn', title: t(`policy.mode.${ds.policy.mode}`) }, t('policy.badge')),
+                ds.scopeGrants?.length > 0 && h('span', { className: 'n2s-badge', title: ds.scopeGrants.join('\n') }, `${t('scope.grants')} · ${ds.scopeGrants.length}`),
                 ds.privacy && Object.keys(ds.privacy).length > 0 && h('span', { className: 'n2s-badge' }, t('ds.privacyCustom')),
                 ds.ssh?.enabled && h('span', { className: 'n2s-badge' }, 'SSH')),
               h('div', { className: 'n2s-list2-sub', title: sourceLocation(t, ds) },
-                [typeLabel(t, ds.type), ds.type !== 'sls' && version, ds.type === 'sls' ? `${ds.database} / ${ds.logstore}` : ds.type !== 'sqlite' && ds.database].filter(Boolean).join(' · ')),
+                [typeLabel(t, ds.type ?? 'mysql'), ds.type !== 'sls' && version, ds.type === 'sls' ? slsDefaultLocation(t, ds) : ds.type !== 'sqlite' && (scopePath(scopeDefaults(ds)) || t('scope.whenQuerying'))].filter(Boolean).join(' · ')),
               ds.type === 'sqlite' && h(FileTables, { t, ds }),
               ds.description && h('div', { className: 'n2s-list2-sub' }, ds.description),
               tr && !tr.busy && !tr.ok && h('div', { className: 'n2s-check-error', role: 'alert' }, tr.error)),
@@ -81,6 +98,8 @@
               tr?.ok ? h('span', { className: 'n2s-faint n2s-small', title: connectionSummary(t, ds.type, tr) }, `${tr.latencyMs} ms`) :
                 !tr && ds.lastTestAt && h('span', { className: 'n2s-faint n2s-small', title: new Date(ds.lastTestAt).toLocaleString() }, relTime(t, ds.lastTestAt))),
             h('div', { className: 'n2s-row', style: { gap: 2, flexWrap: 'nowrap' } },
+              onBrowse && h(QueryScopePicker, { key: ds.id, t, ds, disabled: checking || ds.needsSecret, triggerLabel: t(`scope.browse.${browseKind}`),
+                applyLabel: t('scope.ask'), onApply: scope => onBrowse(ds, scope) }),
               h('button', { type: 'button', className: 'n2s-btn small', disabled: checking, onClick: () => test([ds]) }, tr?.busy ? h('span', { className: 'n2s-spin' }) : null, t('ds.test')),
               h(Dropdown, { label: t('result.more'), trigger: { content: Icon.more() }, items: [
                 !ds.current && { label: t('ds.setCurrent'), icon: Icon.check(14), onClick: async () => { try { await call('setCurrent', { id: ds.id }) } catch (e) { notifyError(e) } refreshDatasources() } },
@@ -95,7 +114,7 @@
 
     function DatasourcePicker({ t, datasources, value, onChange }) {
       return h('select', { className: 'n2s-select', style: { width: 'auto', minWidth: 200 }, value: value ?? '', onChange: (e) => onChange(e.target.value), 'aria-label': t('ds.select') },
-        datasources.map(ds => h('option', { key: ds.id, value: ds.id }, `${ds.name} · ${typeLabel(t, ds.type)} · ${ds.database}`)))
+        datasources.map(ds => h('option', { key: ds.id, value: ds.id }, [ds.name, typeLabel(t, ds.type ?? 'mysql'), ds.type === 'sls' ? slsDefaultLocation(t, ds) : scopePath(scopeDefaults(ds)) || ds.database].filter(Boolean).join(' · '))))
     }
 
     function roleBadge(t, role) {

@@ -37,8 +37,8 @@
     const pendingAsks = []
     const seenSessions = new Set()
     const PENDING_ASK_MS = 60000
-    function addPendingAsk(datasourceId, question) {
-      const pending = { datasourceId, question, at: Date.now(), seen: new Set(seenSessions), sessionId: null }
+    function addPendingAsk(datasourceId, question, queryScope) {
+      const pending = { datasourceId, question, ...scopeFields(queryScope), at: Date.now(), seen: new Set(seenSessions), sessionId: null }
       pendingAsks.push(pending)
       setTimeout(() => { const i = pendingAsks.indexOf(pending); if (i >= 0) pendingAsks.splice(i, 1) }, PENDING_ASK_MS)
       return pending
@@ -49,4 +49,3 @@
       const i = pendingAsks.findIndex(p => now - p.at < PENDING_ASK_MS && (p.sessionId ? p.sessionId === sessionId : !p.seen.has(sessionId)))
       return i >= 0 ? pendingAsks.splice(i, 1)[0] : null
     }
-

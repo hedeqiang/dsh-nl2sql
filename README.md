@@ -119,11 +119,32 @@ All dependencies ship prebuilt binaries, so no install scripts need to run.
 4. Expand the tool result in chat and select **SQL** to see the query and its duration. **More actions** includes feedback, dashboard pinning, exports and sharing. Schema, knowledge and intermediate query details start collapsed.
 5. **Knowledge** — add glossary terms, metric definitions and verified examples to make answers consistent; run an evaluation to measure accuracy.
 
+### Multiple resources on one connection
+
+Browse resources beside a connection in **Manage → Data sources**, then select **Open in Ask**. You can also switch from Ask, Schema, Knowledge or the chat composer. Favorites and recent names are browser-local. Each conversation remembers its selection per connection. Reset restores the connection default. Existing connections and credentials remain separate.
+
+| Connection | Resource | Example `queryScope` for one call |
+|---|---|---|
+| MySQL | Database | `{"database":"ledger"}` |
+| PostgreSQL | Database and schema | `{"database":"finance","schema":"sales"}` |
+| Elasticsearch | Indices, aliases or patterns with an optional time filter | `{"indices":["logs-a","logs-b"],"timeField":"@timestamp","lookbackMinutes":60}` |
+| SQLite | Imported table | `{"table":"orders"}` |
+| SLS | Project, Logstore and lookback | `{"project":"app-prod","logstore":"web-logs","lookbackMinutes":15}` |
+
+MySQL and PostgreSQL may omit the default database. Select one before querying. PostgreSQL discovery then requires access to the `postgres` database. For multiple ES targets use `SELECT COUNT(*) FROM "logs-a,logs-b"`. Select a concrete authorized index when table, column or row restrictions apply. Type a resource name manually if enumeration is unavailable.
+
+Ask to list databases, switch this conversation to `ledger`, or query `finance.sales` once. `nl2sql_scope` supports `current`, `list`, `use` and `reset`. Each side of a reconciliation accepts its own `queryScope`, even on the same connection. A single SQL statement stays inside its target.
+
+Shared users, bots and MCP tokens retain the original access boundary. In **Access control**, grant additional exact database names, `database.schema` pairs or index names one per line. Database permissions, table and column policies, and row rules still apply. Results, history, widgets, alerts and subscriptions record the selected scope. Re-save older reports marked for synchronization to update their scheduler instructions.
+
 ### Alibaba Cloud SLS log analysis
 
 1. Under **Data Q&A → Manage → Data sources**, add **Alibaba Cloud SLS**. Enter the regional endpoint, e.g. `cn-hongkong.log.aliyuncs.com`, without the Project prefix. Both the AccessKey ID and Secret go into the Harness credential store.
-2. Enter a Project and Logstore or use **Load list** for each. Each data source is scoped to one Logstore. Grant [log:GetIndex](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getindex) and [log:GetLogStoreLogs](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getlogsv2) on that Logstore. The optional pickers also need [log:ListProject](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listproject) or [log:ListLogStores](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listlogstores).
-3. Test the connection. This reads the index and counts the last minute of logs. Save, analyze the schema and ask “Chart the number of log entries per minute for the last 15 minutes.” Schema discovery reads index metadata without sampling log values.
+2. Save one connection per region and credential pair. The default Project and Logstore are optional. You can also save just a Project. Existing settings become the defaults. Grant [log:GetIndex](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getindex) and [log:GetLogStoreLogs](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getlogsv2) on permitted logstores.
+3. Testing a selected logstore reads the index and counts the last minute of logs. With no logstore, testing lists resources and requires [log:ListProject](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listproject) or [log:ListLogStores](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listlogstores). Type both names manually when listing is unavailable.
+4. Open **Query scope** in Ask or beside the chat composer. Search or type a Project and Logstore, pick a lookback and apply. Each session remembers its scope. Favorites and recent names are local to the browser. Ask “Count errors in prod-app / access-logs for the last 15 minutes” for one query, or “Switch to staging-app / access-logs” to change the session. `nl2sql_sls` lists resources and manages session scope. Reconciliation accepts independent targets per side.
+
+Shared members and bots are limited to the default logstore unless you add explicit `project.logstore` allow patterns, such as `prod-app.access-logs` or `staging-app.*`. Column rules can include the project, e.g. `prod-app.access-logs.email`. Switching leaves saved defaults unchanged. Re-save pre-upgrade SLS reports before editing defaults so the scheduler receives the pinned scope.
 
 For an indexed HTTP code such as `httpCode`, the overview shows valid responses, the 2xx rate, 5xx count and status distribution. With an indexed numeric field such as `cons` or `request_time`, it also shows mean and P95 per status in the original units. Try “How did the 2xx rate change compared with the previous hour, and which codes contributed most?” Logs can include retries. Check final order status separately.
 

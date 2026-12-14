@@ -119,11 +119,32 @@ dsh plugin --profile desktop remove @hedeqiang/dsh-nl2sql
 4. 在会话中展开工具结果，点击 **SQL** 查看查询和耗时。通过 **更多操作** 提交反馈、固定到看板、导出或发送。表结构、知识库和中间查询默认收起。
 5. **业务知识**：补充词表、指标口径和已验证样例，让回答口径一致；运行评测衡量准确率。
 
+### 一条连接切换多个查询范围
+
+在 **管理 → 数据源** 中点击连接旁的浏览按钮，搜索资源后选择 **前往问答**。也可以直接在问答页、表结构页、业务知识页或聊天输入框旁切换。收藏与最近使用保存在当前浏览器。各会话独立记忆选择，**恢复默认** 会清除当前会话对这条连接的覆盖。已有连接、凭据和权限分别保留，不会按主机名合并。
+
+| 连接 | 可选范围 | 单次调用的 `queryScope` 示例 |
+|---|---|---|
+| MySQL | 数据库 | `{"database":"ledger"}` |
+| PostgreSQL | 数据库和 Schema | `{"database":"finance","schema":"sales"}` |
+| Elasticsearch | 索引、别名、通配模式或多选，可按时间字段筛选 | `{"indices":["logs-a","logs-b"],"timeField":"@timestamp","lookbackMinutes":60}` |
+| SQLite | 已导入文件的数据表 | `{"table":"orders"}` |
+| SLS | Project、Logstore 和时长 | `{"project":"app-prod","logstore":"web-logs","lookbackMinutes":15}` |
+
+MySQL 和 PostgreSQL 可留空默认数据库，查询前再选。PostgreSQL 未填写时通过 `postgres` 库列举资源，账号需有连接权限。ES 多索引 SQL 示例为 `SELECT COUNT(*) FROM "logs-a,logs-b"`。使用表、列或行限制时，ES 请选已授权的具体索引。没有列举权限的账号可以手动填写名称。
+
+可以问「列出可用数据库」「把本会话切到 ledger」，也可以说「只查询一次 finance 的 sales Schema」。`nl2sql_scope` 的 `current`、`list`、`use` 和 `reset` 分别查看、浏览、切换和恢复范围。对账的左右两侧可独立指定 `queryScope`，包含同一个连接下的不同库。每条查询仍只在一个选定范围内执行。
+
+共享成员、机器人及 MCP 令牌沿用连接原来的授权边界。需要扩展时，在 **访问控制** 中逐行填写额外开放的数据库名、`数据库.Schema` 或确切索引名。表和字段限制、行级规则及数据库自身权限仍然生效。结果、历史、看板、告警和订阅会记录执行范围。旧定时报告若显示同步提示，请重新保存以更新已登记的调度指令。
+
 ### 阿里云 SLS 日志分析
 
 1. 在 **数据问答 → 管理 → 数据源 → 新建数据源** 选择 **阿里云 SLS**。填写地域 Endpoint，例如 `cn-hongkong.log.aliyuncs.com`，不带 Project 前缀。AccessKey ID 和 Secret 都保存在 Harness 凭据库。
-2. 手填 Project 和 Logstore，或点击对应的 **加载列表** 后选择。每个数据源绑定一个日志库。建议为该库授予只读权限 [log:GetIndex](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getindex) 和 [log:GetLogStoreLogs](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getlogsv2)。只有加载列表时才需要 [log:ListProject](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listproject) 或 [log:ListLogStores](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listlogstores)。
-3. 点击 **测试连接**，插件会读取索引并对最近一分钟做计数。保存后分析表结构，试问「最近 15 分钟每分钟有多少条日志？画折线图」。表结构分析只读取索引，不自动抽取日志值。
+2. 同一地域和同一套密钥只需保存一个连接。默认 Project 和 Logstore 可留空，也可只填 Project。原有连接会沿用已填的默认值。建议按库授予 [log:GetIndex](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getindex) 和 [log:GetLogStoreLogs](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getlogsv2) 只读权限。
+3. 选定日志库后，**测试连接** 会读取索引并统计最近一分钟的日志。未指定日志库时会尝试列举资源，需要 [log:ListProject](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listproject) 或 [log:ListLogStores](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listlogstores)。没有列举权限时可手填两个名称。
+4. 在问答页或聊天输入框旁点 **查询范围**，搜索或填写 Project、Logstore，再选最近时间并应用。收藏和最近使用保存在当前浏览器。每个会话单独记忆范围。可以直接问「只查 prod-app 项目 access-logs 最近 15 分钟的错误数」，或说「切换到 staging-app 的 access-logs」。`nl2sql_sls` 支持查看、查找和切换范围。跨项目对账时两侧可分别指定项目和日志库。
+
+插件的共享成员和机器人默认只能查询原默认库。需要授权其他范围时，在数据源访问控制中使用允许列表，例如 `prod-app.access-logs` 和 `staging-app.*`。列规则也可以写成 `prod-app.access-logs.email`。切换不会修改保存的默认值。更新前已登记的 SLS 定时报告，请在变更默认库前重新保存，让调度器使用固定的查询范围。
 
 如果日志库有可统计的 HTTP 状态码字段（例如 `httpCode`），自动概览会显示有效响应数、2xx 占比、5xx 数和状态码分布。识别到数值型 `cons`、`request_time` 等字段时，还会按状态码计算均值和 P95，保留原单位。可以直接问「最近一小时与前一小时相比，2xx 占比变化了多少个百分点？哪些状态码贡献最大？」日志可能包含重试，HTTP 响应和最终订单状态要分别核实。
 

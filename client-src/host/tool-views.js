@@ -14,10 +14,16 @@
 
     // The host already labels each tool. Keep the inputs/outputs available on demand.
     function makeContextToolView(ctx, kind) {
-      return function ContextToolView({ block, phase }) {
+      return function ContextToolView({ block, phase, sessionId }) {
+        const changed = phase === 'result' && (block.meta?.queryScopeChanged || block.meta?.slsScopeChanged) && !block.isError
+        const scope = recordScope(block.meta)
+        useEffect(() => {
+          if (sessionId && changed) window.dispatchEvent(new window.CustomEvent('n2s-scope-change', { detail: { sessionId } }))
+        }, [changed, sessionId, JSON.stringify(scope)])
         const t = useMemo(() => ctx.locale.bind(NS), [])
         useSyncExternalStore(ctx.locale.subscribe.bind(ctx.locale), () => ctx.locale.getSnapshot(), () => ctx.locale.getSnapshot())
         if (phase !== 'result') return h('span', { className: 'n2s-spin n2s-muted' })
+        if (changed) return h('span', { className: 'n2s-toolcard n2s-stepinfo' }, scopeSummary(t, scope) || t(`tool.${kind}`))
         const text = toolText(block)
         if (!text) return null
         const data = parseArgs(text)
@@ -49,7 +55,9 @@
         }, [settled, meta])
         if (!settled) return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-spin n2s-muted' }), h('span', { className: 'n2s-muted' }, t('tool.overviewRunning')), h('span', null, args.table ?? '')))
         if (block.isError) return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-notice err' }, block.content?.map(c => (c.type === 'text' ? c.text : '')).join('\n')))
+        const scope = recordScope(meta) ?? recordScope(meta?.results?.find(r => recordScope(r)))
         return h('div', { className: 'n2s-toolcard' },
+          scopePath(scope) && h('div', { className: 'n2s-small n2s-muted' }, scopeSummary(t, scope)),
           h('div', { className: 'n2s-row', style: { marginBottom: 8 } }, h('span', { style: { fontWeight: 500 } }, fmt(t, 'tool.overviewTitle', { table: meta?.table ?? args.table })), meta?.results && h('span', { className: 'n2s-badge' }, fmt(t, 'tool.overviewCount', { count: meta.results.length }))),
           !results ? h('span', { className: 'n2s-spin n2s-muted' }) : h(OverviewGrid, { t, results: results.map(r => (r.expired ? { title: r.title, sql: r.sql, error: t('result.expired') } : r)), pinned: Boolean(args.pin) }))
       }
@@ -91,7 +99,7 @@
           setState('loading')
           try {
             let r = rerun ? null : await call('getResult', { resultId: meta.resultId })
-            if (!r && rerun) r = await call('runQuery', { sql: meta.sql, datasourceId: meta.datasourceId, sessionId: props.sessionId, title: meta.title, chart: meta.chart })
+            if (!r && rerun) r = await call('runQuery', { sql: meta.sql, datasourceId: meta.datasourceId, originalResultId: meta.resultId, ...scopeFields(recordScope(meta)), sessionId: props.sessionId, title: meta.title, chart: meta.chart })
             if (r) { setResult(r); setState('ok') } else setState('expired')
           } catch (e) {
             setState('error'); setResult({ error: e.message })
@@ -115,7 +123,7 @@
         if (!meta?.resultId) return h('div', { className: 'n2s-toolcard n2s-stepinfo' }, toolDetails(title, toolText(block)))
         const content = h(React.Fragment, null,
           state === 'loading' && h('span', { className: 'n2s-spin n2s-muted' }),
-          state === 'expired' && h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-muted n2s-grow' }, `${meta?.title || title} · ${t('result.expired')}`),
+          state === 'expired' && h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-muted n2s-grow' }, [meta?.title || title, scopeSummary(t, recordScope(meta)), t('result.expired')].filter(Boolean).join(' · ')),
             h('button', { type: 'button', className: 'n2s-btn small', onClick: () => load(true) }, t('result.rerun'))),
           state === 'error' && h('div', { className: 'n2s-notice err' }, result?.error),
           state === 'ok' && result && h(ResultView, {
@@ -128,10 +136,11 @@
         if (compact) {
           const item = state === 'ok' ? result : meta
           const name = item.title || args.title || item.columns?.map(c => c.name).join(' · ') || title
+          const scope = recordScope(item) ?? recordScope(meta)
           const toggle = t(expanded ? 'ws.collapse' : 'ws.expand')
           const summary = h(React.Fragment, null, Icon.check(),
             h('span', { className: 'n2s-summary-status' }, t('ws.done')),
-            h('strong', { className: 'n2s-ellipsis', title: name }, name),
+            h('strong', { className: 'n2s-ellipsis', title: [name, scopeSummary(t, scope)].filter(Boolean).join(' · ') }, [name, scopePath(scope)].filter(Boolean).join(' · ')),
             item.rowCount != null && h('span', null, fmt(t, 'result.rows', { count: item.rowCount }), item.truncated ? t('result.truncated') : ''),
             item.elapsedMs != null && h('span', { className: 'n2s-summary-time' }, `${item.elapsedMs} ms`))
           return h('div', { className: 'n2s-toolcard n2s-summary' },

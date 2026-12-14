@@ -136,7 +136,8 @@ export const methods = {
   isVerifiedExample(ds, sql) {
     const norm = (q) => String(q ?? '').replace(/;\s*$/, '').replace(/\s+/g, ' ').trim().toLowerCase()
     const target = norm(sql)
-    return this.knowledgeFor(ds.id).examples.some(e => norm(e.sql) === target) || this.state.dashboards.some(d => d.widgets.some(w => w.datasourceId === ds.id && norm(w.sql) === target))
+    const matches = record => norm(record.sql) === target && this.matchesScope(ds, record)
+    return this.knowledgeFor(ds.id).examples.some(matches) || this.state.dashboards.some(d => d.widgets.some(w => w.datasourceId === ds.id && matches(w)))
   },
 
   /**

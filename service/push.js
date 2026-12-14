@@ -55,14 +55,16 @@ export const methods = {
   replyEntry(sessionId, item) {
     // Old events may contain only the id. Fill missing labels from the saved
     // snapshot without returning its data rows or running the query again.
-    const saved = (!item.title?.trim() || !item.datasourceName || item.rowCount == null || !item.columns?.length)
+    const saved = (!item.title?.trim() || !item.datasourceName || item.rowCount == null || !item.columns?.length || (!item.slsScope && item.datasourceId && this.findDatasource(item.datasourceId)?.type === 'sls'))
       ? this.lookupResult(item.resultId) : null
     const datasourceId = item.datasourceId || saved?.datasourceId
     const ds = datasourceId ? this.findDatasource(datasourceId) : null
     const columns = Array.isArray(item.columns) && item.columns.length ? item.columns : saved?.columns ?? []
+    const slsScope = item.slsScope ?? saved?.slsScope
+    const queryScope = item.queryScope ?? saved?.queryScope ?? slsScope
     return { resultId: item.resultId, sessionId, datasourceId, datasourceName: item.datasourceName || saved?.datasourceName || ds?.name,
       title: item.title?.trim() || saved?.title, sql: item.sql || saved?.sql, rows: item.rowCount ?? saved?.rowCount,
-      at: item.createdAt ?? saved?.createdAt, source: 'agent', logstore: ds?.logstore,
+      at: item.createdAt ?? saved?.createdAt, source: 'agent', queryScope, ...(slsScope ? { slsScope, logstore: slsScope.logstore } : {}),
       fields: columns.map(c => typeof c === 'string' ? c : c?.name).filter(Boolean) }
   },
 
@@ -133,7 +135,7 @@ export const methods = {
 
   // -------------------------------------------------------------- feedback
 
-  async submitFeedback({ resultId, rating, comment, question, sql, datasourceId, sessionId, title }) {
+  async submitFeedback({ resultId, rating, comment, question, sql, datasourceId, sessionId, queryScope, slsScope, title }) {
     const r = resultId ? this.lookupResult(resultId) : undefined
     const ds = this.requireDatasource(r?.datasourceId ?? datasourceId)
     const entry = {
@@ -142,6 +144,7 @@ export const methods = {
       rating: rating === 'up' ? 'up' : 'down',
       datasourceId: ds.id,
       datasourceName: ds.name,
+      ...this.scopeFields(this.scopedDatasource(ds, r?.queryScope ?? r?.slsScope ?? queryScope ?? slsScope, sessionId)),
       resultId: resultId ?? null,
       sessionId: sessionId ?? null,
       title: String(title ?? r?.title ?? '').slice(0, 120),
@@ -172,7 +175,7 @@ export const methods = {
     const f = this.records.get('feedback', id)
     if (!f) throw new UserError('nl2sql/unknown-feedback', '反馈不存在')
     if (saveExample) {
-      await this.saveKnowledgeItem({ datasourceId: f.datasourceId, kind: 'example', item: { question: question || f.question || f.title, sql: correctedSql || f.sql, note: f.rating === 'down' && f.comment ? `修正自反馈：${f.comment}`.slice(0, 500) : '' } })
+      await this.saveKnowledgeItem({ datasourceId: f.datasourceId, kind: 'example', item: { question: question || f.question || f.title, sql: correctedSql || f.sql, queryScope: f.queryScope ?? f.slsScope, note: f.rating === 'down' && f.comment ? `修正自反馈：${f.comment}`.slice(0, 500) : '' } })
       f.savedAsExample = true
     }
     f.status = status === 'open' ? 'open' : status === 'ignored' ? 'ignored' : 'resolved'

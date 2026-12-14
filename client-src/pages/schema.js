@@ -1,4 +1,18 @@
-    function SchemaTab({ t, ds, onAskTable }) {
+    function SchemaTab({ t, ds, onAskTable, initialScope, rememberScope }) {
+      const [scope, setCurrentScope] = useState(initialScope)
+      const setScope = next => { rememberScope(next); setCurrentScope(next) }
+      if (!ds) return null
+      const target = scopeDefaults(ds, scope)
+      const isDefault = JSON.stringify(target) === JSON.stringify(scopeDefaults(ds))
+      return h(React.Fragment, null,
+        h('div', { className: 'n2s-toolbar' }, h('span', { className: 'n2s-small n2s-muted' }, t('sls.scope')),
+          h(QueryScopePicker, { t, ds, scope: target, onApply: setScope, onClear: scope ? () => setScope(null) : undefined })),
+        scopeReady(ds, target)
+          ? h(SchemaContent, { key: JSON.stringify([ds.id, target]), t, ds: { ...ds, ...scopeFields(target) }, isDefault, autoAnalyze: Boolean(scope || ds.type === 'sls' || ds.schemaAnalyzedAt), onAskTable: tb => onAskTable(tb, target) })
+          : h('div', { className: 'n2s-empty' }, t('scope.choose')))
+    }
+
+    function SchemaContent({ t, ds, onAskTable, isDefault, autoAnalyze }) {
       const [schema, setSchema] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(null)
@@ -15,13 +29,14 @@
         const forId = ds.id
         setBusy(true); setError(null)
         try {
-          const sc = await call('analyzeSchema', { id: forId, refresh, ...(onlyTables?.length ? { tables: onlyTables } : {}) })
+          const sc = await call('analyzeSchema', { id: forId, ...scopeFields(recordScope(ds)), refresh, ...(onlyTables?.length ? { tables: onlyTables } : {}) })
           if (currentDs.current === forId) { setSchema(sc); if (onlyTables?.length) { setPicking(null); notify(fmt(t, 'schema.reanalyzedN', { n: onlyTables.length }), 'ok') } }
         } catch (e) { if (currentDs.current === forId) setError(e.message) }
         if (currentDs.current === forId) setBusy(false)
-        refreshDatasources()
+        if (isDefault) refreshDatasources()
       }, [ds?.id])
-      useEffect(() => { setSchema(null); setSelected(null); setPreview(null); setPicking(null); if (ds?.schemaAnalyzedAt) analyze(false) }, [ds?.id])
+      // The parent remounts this panel when either the datasource or resource changes.
+      useEffect(() => { if (autoAnalyze) analyze(false) }, [])
       if (!ds) return null
       const tables = (schema?.tables ?? []).filter(tb => !filter || tb.name.toLowerCase().includes(filter.toLowerCase()) || tb.comment.toLowerCase().includes(filter.toLowerCase()) || tb.columns.some(c => c.name.toLowerCase().includes(filter.toLowerCase())))
       const table = schema?.tables.find(tb => tb.name === selected)
@@ -29,14 +44,14 @@
       const runPreview = async (sql, title) => {
         const forId = ds.id
         setPreview({ busy: true })
-        try { const r = await call('runQuery', { sql, datasourceId: forId, title }); if (currentDs.current === forId) setPreview({ result: r }) } catch (e) { if (currentDs.current === forId) setPreview({ error: e.message }) }
+        try { const r = await call('runQuery', { sql, datasourceId: forId, ...scopeFields(recordScope(ds)), title }); if (currentDs.current === forId) setPreview({ result: r }) } catch (e) { if (currentDs.current === forId) setPreview({ error: e.message }) }
       }
-      const quoteTable = (name) => ds.type === 'mysql' ? `\`${name.replace(/`/g, '``')}\`` : ds.type === 'postgres' ? name.split('.').map(p => `"${p.replace(/"/g, '""')}"`).join('.') : `"${name.replace(/"/g, '""')}"`
+      const quoteTable = (name) => !ds.type || ds.type === 'mysql' ? `\`${name.replace(/`/g, '``')}\`` : ds.type === 'postgres' ? name.split('.').map(p => `"${p.replace(/"/g, '""')}"`).join('.') : `"${name.replace(/"/g, '""')}"`
       const runOverview = async (tb, pin) => {
         const forId = ds.id
         setPreview({ busy: true })
         try {
-          const res = await call('tableOverview', { datasourceId: forId, table: tb.name, pin })
+          const res = await call('tableOverview', { datasourceId: forId, ...scopeFields(recordScope(ds)), table: tb.name, pin })
           if (currentDs.current === forId) setPreview({ overview: res.results, pinned: pin })
         } catch (e) { if (currentDs.current === forId) setPreview({ error: e.message }) }
       }
@@ -56,7 +71,7 @@
             h('button', { type: 'button', 'aria-pressed': mode === 'er', onClick: () => setMode('er') }, t('schema.modeEr'))),
           schema && mode === 'list' && h('button', { type: 'button', className: 'n2s-btn small ghost', 'aria-pressed': Boolean(picking), disabled: busy, onClick: () => setPicking(p => (p ? null : new Set(current ? [current] : []))) }, picking ? t('ds.cancel') : t('schema.pickTables')),
           h('button', { type: 'button', className: 'n2s-btn small', disabled: busy, onClick: () => analyze(true) }, busy ? h('span', { className: 'n2s-spin' }) : Icon.refresh(13), busy ? t('schema.analyzing') : schema ? t('schema.refresh') : t('schema.analyze'))),
-        h(SchemaChanges, { t, ds }),
+        isDefault && h(SchemaChanges, { t, ds }),
         schema && mode === 'er' && h(ErGraph, { t, schema, onPick: (name) => { setSelected(name); setMode('list'); setPreview(null) } }),
         error && h('div', { className: 'n2s-notice err', style: { marginBottom: 12 } }, error),
         !schema && busy && h('div', { className: 'n2s-split' }, h('div', { className: 'n2s-skel', style: { height: 360 } }), h('div', { className: 'n2s-skel', style: { height: 360 } })),

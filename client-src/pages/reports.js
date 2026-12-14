@@ -4,7 +4,7 @@
       return h('div', null,
         pinned && h('div', { className: 'n2s-notice ok', style: { marginBottom: 10 } }, t('schema.overviewPinned')),
         ok.length > 1 && h('div', { className: 'n2s-row', style: { marginBottom: 8 } }, h('span', { className: 'n2s-grow' }), h('button', { type: 'button', className: 'n2s-btn small', onClick: () => setSending(true) }, t('im.shareAll'))),
-        sending && h(SendDialog, { t, initial: { title: `${ok[0].title.split(' · ')[0]} · ${t('ov.suffix')}`, resultIds: ok.map(r => r.resultId) }, onClose: () => setSending(false) }),
+        sending && h(SendDialog, { t, initial: { title: `${ok[0].title.split(' · ')[0]} · ${t('ov.suffix')}`, resultIds: ok.map(r => r.resultId), captions: ok.map(r => shareCaption(t, r)) }, onClose: () => setSending(false) }),
         h('div', { className: 'n2s-dash' }, results.map((r, i) => h('div', { key: i, className: 'n2s-card', style: r.error || r.chart?.type === 'kpi' || /趋势|trend/i.test(r.title) ? { gridColumn: '1 / -1' } : undefined },
           r.error
             ? h(React.Fragment, null, h('div', { style: { fontWeight: 500, marginBottom: 6 } }, r.title), h('div', { className: 'n2s-notice err' }, r.error), h('pre', { className: 'n2s-code', style: { marginTop: 6 } }, r.sql))
@@ -12,6 +12,18 @@
     }
 
     const WEEKDAYS = [1, 2, 3, 4, 5, 6, 7]
+
+    // Older hosts omit type and resolve the saved connection themselves.
+    function taskScope(ds, record) {
+      const saved = recordScope(record)
+      return ds?.type ? scopeDefaults(ds, saved) : saved
+    }
+
+    function TaskScopePicker({ t, ds, scope, onApply, disabled }) {
+      if (!ds) return null
+      return h('div', { className: 'n2s-field full' }, h('span', null, t('sls.scope')),
+        h('div', { className: 'n2s-row' }, h(QueryScopePicker, { key: ds.id, t, ds, scope, onApply, disabled })))
+    }
 
     function ReportChannelField({ t, value, onChange }) {
       return h('div', { className: 'n2s-field full' }, h('label', { htmlFor: 'n2s-rep-channel', className: 'n2s-flabel' }, t('rep.push')),
@@ -23,18 +35,24 @@
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(null)
       const set = (k) => (e) => setForm(f => ({ ...f, [k]: e.target.value }))
+      const selected = datasources.find(d => d.id === form.datasourceId)
+      const queryScope = taskScope(selected, form)
+      const ready = selected && scopeReady(selected, queryScope)
       const save = async () => {
+        if (!ready) return
         setBusy(true); setError(null)
-        try { await call('saveReport', form); onDone() } catch (e) { setError(e.message) }
+        try { await call('saveReport', { ...form, ...scopeFields(queryScope) }); onDone() } catch (e) { setError(e.message) }
         setBusy(false)
       }
       return h('div', { className: 'n2s-card', style: { marginBottom: 12 } },
         h('div', { className: 'n2s-form' },
           h('label', { className: 'n2s-field' }, h('span', null, t('rep.title')), h('input', { className: 'n2s-input', value: form.title, onChange: set('title'), placeholder: t('rep.titlePh') })),
           h('label', { className: 'n2s-field' }, h('span', null, t('ds.select')),
-            h('select', { className: 'n2s-select', value: form.datasourceId, onChange: set('datasourceId') }, datasources.map(d => h('option', { key: d.id, value: d.id }, `${d.name} · ${typeLabel(t, d.type)}`)))),
+            h('select', { className: 'n2s-select', value: form.datasourceId, disabled: busy, onChange: e => { setError(null); setForm(f => ({ ...f, datasourceId: e.target.value, queryScope: undefined, slsScope: undefined })) } }, datasources.map(d => h('option', { key: d.id, value: d.id }, `${d.name} · ${typeLabel(t, d.type ?? 'mysql')}`)))),
+          h(TaskScopePicker, { t, ds: selected, scope: queryScope, disabled: busy, onApply: scope => { setError(null); setForm(f => ({ ...f, ...scopeFields(scope) })) } }),
           h('div', { className: 'n2s-field full' }, h('span', null, t('rep.scope')),
             h('div', { className: 'n2s-seg' }, ['question', 'dashboard'].map(v => h('button', { key: v, type: 'button', 'aria-pressed': form.scope === v, onClick: () => setForm(f => ({ ...f, scope: v })) }, t(`rep.scope.${v}`))))),
+          queryScope && form.scope === 'dashboard' && h('div', { className: 'n2s-small n2s-muted full' }, t('task.dashboardScope')),
           form.scope === 'question' && h('label', { className: 'n2s-field full' }, h('span', null, t('rep.question')), h('textarea', { className: 'n2s-textarea', value: form.question, onChange: set('question'), placeholder: t('rep.questionPh') })),
           h('label', { className: 'n2s-field full' }, h('span', null, t('rep.instructions')), h('textarea', { className: 'n2s-textarea', style: { minHeight: 52 }, value: form.instructions, onChange: set('instructions'), placeholder: t('rep.instructionsPh') })),
           h('div', { className: 'n2s-field' }, h('span', null, t('rep.period')),
@@ -49,7 +67,7 @@
         error && h('div', { className: 'n2s-notice err', style: { marginTop: 10 } }, error),
         h('div', { className: 'n2s-row', style: { marginTop: 12, justifyContent: 'flex-end' } },
           h('button', { type: 'button', className: 'n2s-btn ghost', onClick: onCancel }, t('ds.cancel')),
-          h('button', { type: 'button', className: 'n2s-btn primary', disabled: busy || !form.title.trim() || (form.scope === 'question' && !form.question.trim()), onClick: save }, t('ds.save'))))
+          h('button', { type: 'button', className: 'n2s-btn primary', disabled: busy || !ready || !form.title.trim() || (form.scope === 'question' && !form.question.trim()), onClick: save }, t('ds.save'))))
     }
 
     function ReportsTab({ t, ds, datasources, onOpenSession, onOpenSchedules }) {
@@ -75,7 +93,9 @@
           h('span', { className: 'n2s-tile', 'aria-hidden': true }, svg(16, [h('circle', { key: 1, cx: 8, cy: 8, r: 5.5 }), h('path', { key: 2, d: 'M8 5v3.2l2 1.3' })])),
           h('div', { className: 'n2s-grow', style: { minWidth: 0 } },
             h('div', { className: 'n2s-row', style: { gap: 6 } }, h('span', { className: 'n2s-list2-title' }, r.title), r.channelName && h('span', { className: 'n2s-badge' }, Icon.send(11), r.channelName)),
-            h('div', { className: 'n2s-list2-sub' }, `${t(`rep.period.${r.period}`)} ${r.period === 'weekly' ? r.weekdays.map(d => t(`rep.wd.${d}`)).join(listSep()) + ' ' : ''}${r.time.slice(0, 5)} · ${r.datasourceName} · ${r.scope === 'question' ? r.question : t('rep.scope.dashboard')}`)),
+            h('div', { className: 'n2s-list2-sub' }, `${t(`rep.period.${r.period}`)} ${r.period === 'weekly' ? r.weekdays.map(d => t(`rep.wd.${d}`)).join(listSep()) + ' ' : ''}${r.time.slice(0, 5)} · ${r.datasourceName} · ${r.scope === 'question' ? r.question : t('rep.scope.dashboard')}`),
+            recordScope(r) && h('div', { className: 'n2s-list2-sub', title: scopeSummary(t, recordScope(r)) }, r.scope === 'dashboard' ? scopePath(recordScope(r)) : scopeSummary(t, recordScope(r)))),
+          r.needsScopeSync && h('span', { className: 'n2s-badge warn' }, t('rep.slsResave')),
           h('div', { className: 'n2s-list2-side' },
             statusDot(r.status),
             h('span', { className: 'n2s-faint n2s-small' }, r.scheduledAt && r.status === 'active' ? `${t('rep.next')} ${new Date(r.scheduledAt).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '')),

@@ -16,7 +16,7 @@
     function mergeReplyInfo(row, fallback) {
       if (!fallback) return row
       const merged = { ...row }
-      for (const key of ['title', 'datasourceId', 'datasourceName', 'logstore', 'sql', 'at', 'rows', 'fields']) {
+      for (const key of ['title', 'datasourceId', 'datasourceName', 'queryScope', 'slsScope', 'logstore', 'sql', 'at', 'rows', 'fields']) {
         const value = row[key]
         if (value == null || (typeof value === 'string' && !value.trim()) || (Array.isArray(value) && !value.length)) merged[key] = fallback[key]
       }
@@ -58,7 +58,7 @@
       const [loadedInfo, setLoadedInfo] = useState(() => new Map())
       const rememberInfo = useCallback(result => {
         const { resultId, title, datasourceId, datasourceName, rowCount, columns, createdAt, sql } = result
-        setLoadedInfo(prev => new Map(prev).set(resultId, { title, datasourceId, datasourceName, rows: rowCount ?? result.rows.length,
+        setLoadedInfo(prev => new Map(prev).set(resultId, { title, datasourceId, datasourceName, ...scopeFields(recordScope(result)), rows: rowCount ?? result.rows.length,
           fields: columns.map(c => c.name), at: createdAt, sql }))
       }, [])
       const [retry, setRetry] = useState(0)
@@ -83,8 +83,11 @@
           const title = r.title?.trim() || fields.join(' · ') || r.sql?.replace(/\s+/g, ' ').trim() ||
             (list.loading ? t('pre.loading') : `${t('hist.untitled')} · ${r.resultId}`)
           const name = r.datasourceName || ds?.name || r.datasourceId
-          const store = r.logstore || ds?.logstore
-          return { ...r, title, name, store, indexText: [title, name, store, r.sql, ...fields].join(' ').toLowerCase() }
+          // A connection's defaults can change after the snapshot was created.
+          const queryScope = recordScope(r)
+          const resource = scopePath(queryScope) || r.logstore
+          const scopeLabel = scopeSummary(t, queryScope) || resource
+          return { ...r, title, name, resource, scopeLabel, indexText: [title, name, scopeLabel, resource?.replaceAll(' / ', '/'), queryScope?.timeField, ...(queryScope?.indices ?? []), r.sql, ...fields].join(' ').toLowerCase() }
         })
       }, [list.value, list.loading, loadedInfo, initial, datasources, scope, sessionId, messageId, replyIds, t, reruns])
       const needle = search.trim().toLowerCase()
@@ -108,7 +111,7 @@
       }, [current?.resultId])
       const addRerun = r => {
         const { resultId, datasourceId, datasourceName, title, sql, rowCount, createdAt, columns } = r
-        setReruns(prev => [...prev, { resultId, datasourceId, datasourceName, sessionId: scope || undefined, title, sql, rows: rowCount, at: createdAt, fields: columns.map(c => c.name), source: 'ui' }])
+        setReruns(prev => [...prev, { resultId, datasourceId, datasourceName, ...scopeFields(recordScope(r)), sessionId: scope || undefined, title, sql, rows: rowCount, at: createdAt, fields: columns.map(c => c.name), source: 'ui' }])
         setSearch(''); setSelected(resultId)
       }
       const action = (label, icon, click, disabled) => h('button', { type: 'button', className: 'n2s-iconbtn', title: label, 'aria-label': label, onClick: click, disabled }, icon)
@@ -140,8 +143,8 @@
               checked && h('input', { type: 'checkbox', 'aria-label': fmt(t, 'im.selectResult', { title: r.title }), checked: checked.includes(r.resultId),
                 disabled: batch.length >= 10 && !checked.includes(r.resultId),
                 onChange: e => setChecked(e.target.checked ? [...checked, r.resultId] : checked.filter(id => id !== r.resultId)) }),
-              h('button', { type: 'button', ref: i === index ? active : null, 'aria-current': i === index ? 'true' : undefined, onClick: () => select(r.resultId), title: [r.title, sourceLabel(t, r.source), r.at && relTime(t, r.at)].filter(Boolean).join(' · ') },
-                h('span', null, i + 1), h('div', null, h('b', null, r.title), h('small', null, [r.name, r.store, r.rows != null && fmt(t, 'result.rows', { count: r.rows })].filter(Boolean).join(' · ')))))),
+              h('button', { type: 'button', ref: i === index ? active : null, 'aria-current': i === index ? 'true' : undefined, onClick: () => select(r.resultId), title: [r.title, r.name, r.scopeLabel, sourceLabel(t, r.source), r.at && relTime(t, r.at)].filter(Boolean).join(' · ') },
+                h('span', null, i + 1), h('div', null, h('b', null, r.title), h('small', null, [r.name, r.resource, r.rows != null && fmt(t, 'result.rows', { count: r.rows })].filter(Boolean).join(' · ')))))),
               entries.length >= 1000 && h('small', null, t('ws.limit')))),
           current ? h(WorkspaceSnapshot, { key: `${current.resultId}:${retry}`, t, entry: current, sessionId: scope || undefined, initial: initial?.resultId === current.resultId && Array.isArray(initial.rows) ? initial : null, onClose, onSnapshot, rememberInfo: messageId ? rememberInfo : null, addRerun: messageId ? null : addRerun, selecting: !!checked })
             : h('div', { className: 'n2s-work-empty', role: 'status' }, list.loading ? t('pre.loading') : list.error?.message || t(entries.length ? 'ws.none' : messageId ? 'ws.noReplyResults' : 'ws.empty'),
@@ -164,7 +167,7 @@
         h('pre', { className: 'n2s-code' }, entry.sql),
         snapshot.error || !addRerun ? h('button', { className: 'n2s-btn', onClick: snapshot.reload }, t('ws.refresh')) :
           addRerun && h('button', { className: 'n2s-btn', disabled: busy || !entry.datasourceId || !entry.sql, onClick: () => run(async () => {
-            try { addRerun(await call('runQuery', { datasourceId: entry.datasourceId, sessionId, sql: entry.sql, title: entry.title })) }
+            try { addRerun(await call('runQuery', { datasourceId: entry.datasourceId, sessionId, originalResultId: entry.resultId, ...scopeFields(recordScope(entry)), sql: entry.sql, title: entry.title })) }
             catch (e) { setError(e.message) }
           }) }, Icon.refresh(), t('result.rerun')))
     }
@@ -195,10 +198,11 @@
       const size = 50
       const slice = { ...filtered, rows: filtered.rows.slice(page * size, (page + 1) * size) }
       const when = result.createdAt || entry.at
+      const scopeLabel = scopeSummary(t, recordScope(result)) || entry.scopeLabel
       const icons = { logs: Icon.logs, table: Icon.table, json: Icon.json, chart: Icon.chart }
       return h('div', { className: 'n2s-work-detail' },
         h('div', { className: 'n2s-work-tools' },
-          h('div', { className: 'n2s-row n2s-small n2s-muted' }, Icon.db(), h('strong', null, entry.name || result.datasourceName), entry.store && h('code', null, entry.store),
+          h('div', { className: 'n2s-row n2s-small n2s-muted' }, Icon.db(), h('strong', null, entry.name || result.datasourceName), scopeLabel && h('code', null, scopeLabel),
             when != null && h('time', null, new Date(when).toLocaleString(uiLocale())),
             result.elapsedMs != null && h('span', { className: 'n2s-work-elapsed' }, fmt(t, 'result.elapsed', { ms: result.elapsedMs })),
             result.hiddenColumns > 0 && h('span', { className: 'n2s-badge warn' }, fmt(t, 'policy.hiddenCount', { count: result.hiddenColumns })),

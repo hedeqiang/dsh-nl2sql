@@ -21,6 +21,7 @@ import { kindOf, loadAdapters } from '../channels/index.js'
 import { writeXlsx } from '../xlsx.js'
 import { chartModesOf, clip, channelUserError } from './channels.js'
 import { UserError, newId, pick, requireText } from './shared.js'
+import { savedScope } from './dashboards.js'
 
 const PERIODS = ['daily', 'weekly', 'monthly']
 const GRAINS = ['hour', 'day', 'week', 'month', 'year']
@@ -224,7 +225,11 @@ export const methods = {
     const ofSession = this.records.list('history', { ref: r.datasourceId, since: (r.createdAt ?? 0) - 60000, limit: 5, filter: h => h.resultId === resultId })
     if (ofSession.length && !ofSession.some(h => h.sessionId === sessionId)) throw new UserError('nl2sql/access-denied', '只能订阅本聊天中查询过的结果')
     this.assertResultAccess(r, actor)
-    return { datasourceId: r.datasourceId, sql: r.baseSql ?? r.sql, chart: r.chart, title: r.title }
+    const ds = this.requireDatasource(r.datasourceId)
+    const source = { datasourceId: r.datasourceId, sql: r.baseSql ?? r.sql, chart: r.chart, title: r.title }
+    if (ds.type === 'sls' && !r.queryScope && !r.slsScope) throw new UserError('nl2sql/invalid', '原查询未记录 SLS 查询范围，请重新查询后再订阅')
+    Object.assign(source, this.scopeFields(this.scopedDatasource(ds, r.queryScope ?? r.slsScope, undefined, actor)))
+    return source
   },
 
   chatItemsOf(channelId, chatId) {
@@ -249,10 +254,11 @@ export const methods = {
     if (input.resultId) {
       Object.assign(sub, { source: 'sql' }, this.chatSourceFromResult(sessionId, input.resultId, { ...actor, kind: ctx.platform }))
     } else if (input.metric) {
-      const ds = this.datasourceForSession(sessionId, input.datasource)
+      const ds = this.scopedDatasource(this.datasourceForSession(sessionId, input.datasource), input.queryScope ?? input.slsScope, sessionId, actor)
       this.assertAccess(actor, ds)
       const m = this.findMetric(ds, input.metric)
       if (!m) throw new UserError('nl2sql/unknown-metric', `指标库中没有「${input.metric}」`)
+      Object.assign(sub, this.scopeFields(ds))
       Object.assign(sub, { source: 'metric', datasourceId: ds.id, metric: m.name, grain: input.grain && GRAINS.includes(input.grain) ? input.grain : undefined, range: input.range && RANGES.includes(input.range) ? input.range : (input.grain ? 'last30d' : 'yesterday'), title: m.name })
     } else {
       throw new UserError('nl2sql/invalid', '请提供要订阅的 resultId（本聊天中之前的查询结果）或指标名 metric')
@@ -279,9 +285,11 @@ export const methods = {
     if (input.resultId) {
       const s = this.chatSourceFromResult(sessionId, input.resultId, { ...actor, kind: ctx.platform })
       Object.assign(def, { source: 'sql', datasourceId: s.datasourceId, sql: s.sql, name: input.name || s.title })
+      Object.assign(def, savedScope(s))
     } else if (input.metric) {
-      const ds = this.datasourceForSession(sessionId, input.datasource)
+      const ds = this.scopedDatasource(this.datasourceForSession(sessionId, input.datasource), input.queryScope ?? input.slsScope, sessionId, actor)
       Object.assign(def, { source: 'metric', datasourceId: ds.id, metric: input.metric, grain: input.grain ?? 'day', name: input.name || input.metric })
+      Object.assign(def, this.scopeFields(ds))
     } else {
       throw new UserError('nl2sql/invalid', '请提供要监控的 resultId（本聊天中之前的查询结果）或指标名 metric')
     }
@@ -304,7 +312,7 @@ export const methods = {
   publicSubscription(s) {
     const ch = this.state.channels.find(c => c.id === s.channelId)
     return {
-      kind: 'subscription', ...s, schedule: scheduleText(s),
+      kind: 'subscription', ...s, ...savedScope(s), schedule: scheduleText(s),
       channelName: ch?.name ?? null, datasourceName: this.findDatasource(s.datasourceId)?.name ?? s.datasourceId,
       nextAt: s.status === 'active' ? (nextSubscriptionSlot(s) ?? null) : null,
     }
@@ -317,6 +325,7 @@ export const methods = {
     return {
       kind: 'alert', id: a.id, title: a.name, channelId: a.chatTarget?.channelId, chatId: a.chatTarget?.chatId, chatName: a.chatTarget?.chatName ?? null, platform: a.chatTarget?.platform,
       createdBy: a.createdBy ?? null, createdAt: a.createdAt, datasourceId: a.datasourceId, datasourceName: this.findDatasource(a.datasourceId)?.name ?? a.datasourceId,
+      ...savedScope(a),
       schedule: { '15m': '每 15 分钟检查', hour: '每小时检查', day: `每天 ${a.at ?? '09:00'} 检查` }[a.every] ?? a.every,
       condition: a.condition, conditionText: condText, metric: a.metric ?? null, every: a.every, at: a.at ?? null, cooldownMin: a.cooldownMin, mentionMe: Boolean(a.chatTarget?.mentionUser),
       status: a.chatStatus === 'suspended' ? 'suspended' : a.enabled ? 'active' : 'paused', state: a.state,
@@ -417,14 +426,19 @@ export const methods = {
   },
 
   /** Actor allowed to run an item now, or { refused } with the reason. */
-  creatorCheck(createdBy, target, datasourceId) {
+  creatorCheck(createdBy, target, datasourceId, queryScope) {
     const r = this.resolveCreator(createdBy, target)
     if (r.refused) return r
     if (!CREATOR_ROLES.includes(r.actor.role)) return { refused: `成员「${createdBy.name}」已不是管理员或分析师` }
     const ds = this.findDatasource(datasourceId)
     if (!ds) return { refused: '数据源已被删除' }
-    try { this.assertAccess(r.actor, ds) } catch (error) { return { refused: error.message } }
-    return { actor: { ...r.actor, kind: createdBy.platform } }
+    const actor = { ...r.actor, kind: createdBy.platform }
+    try {
+      this.assertAccess(actor, ds)
+      if (ds.type === 'sls' && !queryScope) return { refused: '缺少固定的 SLS 查询范围，请重新创建' }
+      this.resolveQueryScope(ds, queryScope, undefined, actor)
+    } catch (error) { return { refused: error.message } }
+    return { actor }
   },
 
   async runSubscription(id, { now = new Date(), slot } = {}) {
@@ -432,7 +446,7 @@ export const methods = {
     if (!sub) throw new UserError('nl2sql/invalid', '订阅不存在')
     sub.lastSlot = slot ?? lastSubscriptionSlot(sub, now) ?? now.getTime()
     sub.lastRunAt = Date.now()
-    const check = this.creatorCheck(sub.createdBy, sub, sub.datasourceId)
+    const check = this.creatorCheck(sub.createdBy, sub, sub.datasourceId, sub.queryScope ?? sub.slsScope)
     if (check.refused) {
       sub.status = 'suspended'
       sub.lastError = check.refused
@@ -443,11 +457,13 @@ export const methods = {
     const actor = check.actor
     try {
       const result = sub.source === 'metric'
-        ? await this.queryMetric({ datasourceId: sub.datasourceId, metric: sub.metric, grain: sub.grain, range: sub.range, title: sub.title, source: 'subscription', actor })
-        : await this.runQuery({ sql: sub.sql, datasourceId: sub.datasourceId, title: sub.title, chart: sub.chart, source: 'subscription', actor, confirmScan: true })
+        ? await this.queryMetric({ datasourceId: sub.datasourceId, ...savedScope(sub), metric: sub.metric, grain: sub.grain, range: sub.range, title: sub.title, source: 'subscription', actor })
+        : await this.runQuery({ sql: sub.sql, datasourceId: sub.datasourceId, ...savedScope(sub), title: sub.title, chart: sub.chart, source: 'subscription', actor, confirmScan: true })
+      const label = this.scopeLabel(sub.queryScope ?? sub.slsScope)
+      const origin = label ? ` · ${label}` : ''
       await this.deliverToChat(sub.channelId, sub.chatId, {
         title: `📬 ${sub.title}`,
-        text: `<font color='grey'>${scheduleText(sub)} · 数据源：${result.datasourceName ?? ''} · 订阅人：${sub.createdBy?.name ?? ''}</font>`,
+        text: `<font color='grey'>${scheduleText(sub)} · 数据源：${result.datasourceName ?? ''}${origin} · 订阅人：${sub.createdBy?.name ?? ''}</font>`,
         results: [result],
         footer: `数据问答 · 群订阅 · ${new Date().toLocaleString('zh-CN', { hour12: false })}`,
       }, { chatType: sub.chatType, userId: sub.createdBy?.userId, source: 'subscription' })
@@ -481,7 +497,7 @@ export const methods = {
    * lost access.
    */
   async chatAlertActor(a) {
-    const check = this.creatorCheck(a.createdBy ?? {}, a.chatTarget, a.datasourceId)
+    const check = this.creatorCheck(a.createdBy ?? {}, a.chatTarget, a.datasourceId, a.queryScope ?? a.slsScope)
     if (!check.refused) return check.actor
     const cur = (this.state.alerts ?? []).find(x => x.id === a.id)
     if (cur) {
@@ -508,12 +524,12 @@ export const methods = {
 
 // ------------------------------------------------------------------ tools
 
-function registerTools(ctx, service, { textBlock }) {
+function registerTools(ctx, service, { textBlock, SCOPE_PARAMS, scopeOverride }) {
   const fail = (fn) => async (args, exec) => {
     try { return await fn(args ?? {}, exec) } catch (error) { throw error instanceof UserError ? new Error(error.message) : error }
   }
   const out = { schema: { type: 'object' }, render: (_args, value) => textBlock(JSON.stringify(value)) }
-  const short = (x) => ({ id: x.id, kind: x.kind, title: x.title, schedule: x.schedule, ...(x.conditionText ? { condition: x.conditionText } : {}), datasource: x.datasourceName, status: x.status, createdBy: x.createdBy?.name, ...(x.lastError ? { lastError: x.lastError } : {}) })
+  const short = (x) => ({ id: x.id, kind: x.kind, title: x.title, schedule: x.schedule, ...(x.conditionText ? { condition: x.conditionText } : {}), datasource: x.datasourceName, ...savedScope(x), status: x.status, createdBy: x.createdBy?.name, ...(x.lastError ? { lastError: x.lastError } : {}) })
   ctx.tools.register({
     name: 'nl2sql_subscribe',
     description: 'Only in IM bot chats: subscribe the CURRENT chat to a scheduled delivery of a result ("每天 9 点把这个发到群里", "每周一早上推送周报"). Source: resultId of a previous query in this chat (its SQL, chart and title are re-run at each delivery) or a metric name from the metric library (+grain/range, relative ranges stay relative). Schedule: time HH:MM local, period daily | weekly (weekdays 1=Mon…7=Sun) | monthly (monthDay). Only admin/analyst members may create. Refused outside bot chats.',
@@ -521,6 +537,7 @@ function registerTools(ctx, service, { textBlock }) {
       type: 'object',
       properties: {
         resultId: { type: 'string', description: 'resultId of a previous nl2sql_query / nl2sql_metric result in this chat.' },
+        ...SCOPE_PARAMS,
         metric: { type: 'string', description: 'Metric name from the metric library (instead of resultId).' },
         grain: { type: 'string', enum: GRAINS, description: 'Metric time bucket.' },
         range: { type: 'string', enum: RANGES, description: 'Metric relative time range (default yesterday, or last30d with grain).' },
@@ -537,7 +554,7 @@ function registerTools(ctx, service, { textBlock }) {
     output: out,
     presentCall: (args) => ({ card: 'generic', title: `订阅：${args?.title ?? args?.metric ?? ''}`, kind: 'edit' }),
     execute: fail(async (args, exec) => {
-      const s = await service.createChatSubscription(exec.agent?.id, args)
+      const s = await service.createChatSubscription(exec.agent?.id, { ...args, queryScope: scopeOverride(args) })
       return { created: short(s), note: `已订阅，${s.schedule} 推送到本聊天。` }
     }),
   })
@@ -548,6 +565,7 @@ function registerTools(ctx, service, { textBlock }) {
       type: 'object',
       properties: {
         resultId: { type: 'string', description: 'resultId of a previous result in this chat.' },
+        ...SCOPE_PARAMS,
         metric: { type: 'string', description: 'Metric name (instead of resultId).' },
         grain: { type: 'string', enum: ['hour', 'day', 'week', 'month'] },
         datasource: { type: 'string', description: 'Data source id or name for metric.' },
@@ -576,7 +594,7 @@ function registerTools(ctx, service, { textBlock }) {
     output: out,
     presentCall: (args) => ({ card: 'generic', title: `告警：${args?.name ?? args?.metric ?? ''}`, kind: 'edit' }),
     execute: fail(async (args, exec) => {
-      const a = await service.createChatAlert(exec.agent?.id, args)
+      const a = await service.createChatAlert(exec.agent?.id, { ...args, queryScope: scopeOverride(args) })
       return { created: short(a), note: `已设置告警（${a.schedule}），触发时发到本聊天。` }
     }),
   })

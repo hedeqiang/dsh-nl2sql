@@ -3,6 +3,7 @@
  *
  *   test()                      → { version, user, database, tableCount, readOnlyGrant, grants, warnings }
  *   introspect()                → { version, tables, columns, foreignKeys, indexes }  (raw, driver-neutral)
+ *   listResources(kind)         → string[] of visible database/schema/index/alias names
  *   query(sql, { timeoutMs, maxRows }) → { columns: [{ name, kind, table?, column? }], rows: any[][] }
  *   explain(sql, { timeoutMs }) → { plan: object[], scans: [{ table, rows }] }
  *   sampleColumn(table, column) → [{ value, count }]
@@ -149,6 +150,14 @@ class MysqlDriver {
   async objects(sql, params, timeoutMs) {
     const { rows, fields } = await this.run(sql, params, timeoutMs)
     return rows.map(r => Object.fromEntries(fields.map((f, i) => [f.name, r[i]])))
+  }
+
+  async listResources(kind) {
+    if (kind !== 'databases') throw new DriverError('mysql/resource', 'MySQL 仅支持列出数据库')
+    const rows = await this.objects(`SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA
+      WHERE LOWER(SCHEMA_NAME) NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')
+      ORDER BY SCHEMA_NAME`, [], 10000)
+    return rows.map(r => r.name)
   }
 
   async test() {
@@ -340,24 +349,35 @@ class PostgresDriver {
     return String(name).split('.').map(p => `"${p.replace(/"/g, '""')}"`).join('.')
   }
 
-  async run(sql, params, timeoutMs, rowMode) {
+  async readOnly(timeoutMs, execute) {
     const client = await this.pool.connect()
+    let broken = false
     try {
       await client.query('BEGIN READ ONLY')
-      await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`)
       try {
-        // Extended protocol (parse/bind/execute) refuses multi-statement strings, so a
-        // guard mistake cannot smuggle `; COMMIT; …` past the READ ONLY transaction.
-        return await client.query({ text: sql, values: params ?? [], types: this.types, queryMode: 'extended', ...(rowMode ? { rowMode } : {}) })
+        await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`)
+        const schemas = this.schemas
+        if (schemas) {
+          // One quoted identifier per schema, including names with capitals or
+          // quotes. pg_catalog is implicitly first; put temporary tables last.
+          const path = [...schemas.map(name => pg.escapeIdentifier(name)), 'pg_temp'].join(', ')
+          await client.query({ text: "SELECT pg_catalog.set_config('search_path', $1, true)", values: [path], queryMode: 'extended' })
+        }
+        return await execute(client)
       } finally {
-        await client.query('ROLLBACK').catch(() => {})
+        await client.query('ROLLBACK').catch(() => { broken = true })
       }
     } catch (error) {
       if (error.code === '57014') throw new DriverError('query/timeout', `查询超时（>${timeoutMs}ms）`)
       throw error
     } finally {
-      client.release()
+      client.release(broken)
     }
+  }
+
+  async run(sql, params, timeoutMs, rowMode) {
+    // Extended protocol refuses multi-statement strings on both execution paths.
+    return this.readOnly(timeoutMs, client => client.query({ text: sql, values: params ?? [], types: this.types, queryMode: 'extended', ...(rowMode ? { rowMode } : {}) }))
   }
 
   async objects(sql, params, timeoutMs) {
@@ -365,8 +385,22 @@ class PostgresDriver {
   }
 
   get schemas() {
+    if (this.conf.queryScope?.schema) return [this.conf.queryScope.schema]
+    if (this.conf.queryScope?.schemas?.length) return this.conf.queryScope.schemas
     const list = String(this.conf.schemas ?? '').split(/[,\s]+/).filter(Boolean)
     return list.length ? list : null
+  }
+
+  async listResources(kind) {
+    const sql = kind === 'databases'
+      ? `SELECT datname AS name FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate
+           AND pg_catalog.has_database_privilege(oid, 'CONNECT') ORDER BY datname`
+      : kind === 'schemas'
+        ? `SELECT nspname AS name FROM pg_catalog.pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
+             AND pg_catalog.has_schema_privilege(oid, 'USAGE') ORDER BY nspname`
+        : null
+    if (!sql) throw new DriverError('postgres/resource', 'PostgreSQL 仅支持列出数据库或 Schema')
+    return (await this.objects(sql, [], 10000)).map(r => r.name)
   }
 
   schemaFilter(col) {
@@ -457,23 +491,10 @@ class PostgresDriver {
   async cursorRun(sql, { timeoutMs, maxRows }) {
     const head = cursorHead(sql)
     if (!head || !Number.isFinite(maxRows)) return this.run(sql, [], timeoutMs, 'array')
-    const client = await this.pool.connect()
-    try {
-      await client.query('BEGIN READ ONLY')
-      await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`)
-      try {
-        // Extended protocol refuses multi-statement strings: the DECLARE cannot carry a second statement.
-        await client.query({ text: `DECLARE nl2sql_cur NO SCROLL CURSOR FOR ${sql}`, queryMode: 'extended' })
-        return await client.query({ text: `FETCH FORWARD ${Math.max(1, Math.floor(maxRows) + 1)} FROM nl2sql_cur`, types: this.types, queryMode: 'extended', rowMode: 'array' })
-      } finally {
-        await client.query('ROLLBACK').catch(() => {})
-      }
-    } catch (error) {
-      if (error.code === '57014') throw new DriverError('query/timeout', `查询超时（>${timeoutMs}ms）`)
-      throw error
-    } finally {
-      client.release()
-    }
+    return this.readOnly(timeoutMs, async client => {
+      await client.query({ text: `DECLARE nl2sql_cur NO SCROLL CURSOR FOR ${sql}`, queryMode: 'extended' })
+      return client.query({ text: `FETCH FORWARD ${Math.max(1, Math.floor(maxRows) + 1)} FROM nl2sql_cur`, types: this.types, queryMode: 'extended', rowMode: 'array' })
+    })
   }
 
   async query(sql, { timeoutMs, maxRows }) {
@@ -529,6 +550,24 @@ class PostgresDriver {
 const ES_NUM = new Set(['long', 'integer', 'short', 'byte', 'double', 'float', 'half_float', 'scaled_float', 'unsigned_long'])
 const ES_TIME = new Set(['datetime', 'date', 'time', 'date_nanos'])
 
+// ES accepts a comma-separated multi-target path. Encode each token separately
+// so separators remain unambiguous; system indices must never become choices.
+const esUserName = name => typeof name === 'string' && name.length > 0 && !/^[._+\-]|[\s,:/\\]/.test(name)
+const esPath = names => names.map(encodeURIComponent).join(',')
+
+function esColumns(properties, prefix = '', out = []) {
+  for (const [field, spec] of Object.entries(properties ?? {})) {
+    const name = prefix ? `${prefix}.${field}` : field
+    if (spec.properties) { esColumns(spec.properties, name, out); continue }
+    const t = spec.type ?? 'object'
+    const dataType = ES_NUM.has(t) ? (t === 'long' || t === 'unsigned_long' ? 'bigint' : t === 'integer' || t === 'short' || t === 'byte' ? 'int' : 'double')
+      : t === 'date' || t === 'date_nanos' ? 'datetime' : t === 'boolean' ? 'tinyint' : t === 'keyword' || t === 'constant_keyword' || t === 'wildcard' ? 'varchar' : t === 'text' || t === 'match_only_text' ? 'text' : t
+    const columnType = t === 'boolean' ? 'tinyint(1)' : t + (spec.fields?.keyword ? ' (+keyword)' : '')
+    out.push({ name, dataType, columnType, nullable: true, key: name === '_id' ? 'PRI' : '', comment: spec.meta?.description ?? '' })
+  }
+  return out
+}
+
 class ElasticsearchDriver {
   constructor(conf) {
     this.conf = conf
@@ -539,11 +578,39 @@ class ElasticsearchDriver {
     this.headers = { 'content-type': 'application/json', accept: 'application/json' }
     if (conf.apiKey) this.headers.authorization = `ApiKey ${conf.apiKey}`
     else if (conf.user) this.headers.authorization = `Basic ${Buffer.from(`${conf.user}:${conf.password ?? ''}`).toString('base64')}`
-    this.indexPattern = String(conf.database || '*').trim() || '*'
+    this.indexPattern = conf.queryScope?.indices?.join(',') || String(conf.database || '*').trim() || '*'
   }
 
   ident(name) {
-    return /^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) ? name : `"${String(name).replace(/"/g, '""')}"`
+    return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `"${String(name).replace(/"/g, '""')}"`
+  }
+
+  async listResources(kind) {
+    if (!['indices', 'aliases'].includes(kind)) throw new DriverError('es/resource', 'Elasticsearch 仅支持列出索引或别名')
+    // Available on 7.7 (before _resolve/index). Get Alias uses index metadata
+    // permissions, without requiring the cluster monitoring grant of CAT.
+    const metadata = await this.request('GET', '/_alias?expand_wildcards=open')
+    const names = new Set(), hidden = new Set()
+    for (const [index, info] of Object.entries(metadata)) {
+      if (kind === 'indices') {
+        if (esUserName(index)) names.add(index)
+      } else {
+        for (const [alias, spec] of Object.entries(info.aliases ?? {})) {
+          if (!esUserName(index) || !esUserName(alias) || spec?.is_hidden) hidden.add(alias)
+          else names.add(alias)
+        }
+      }
+    }
+    return [...names].filter(name => !hidden.has(name)).sort()
+  }
+
+  timeFilter() {
+    const { timeField, lookbackMinutes } = this.conf.queryScope ?? {}
+    if (lookbackMinutes == null) return undefined
+    if (typeof timeField !== 'string' || !timeField.trim() || !Number.isSafeInteger(lookbackMinutes) || lookbackMinutes < 1) {
+      throw new DriverError('es/time-range', '请选择有效的时间字段和查询分钟数')
+    }
+    return { range: { [timeField]: { gte: `now-${lookbackMinutes}m`, lt: 'now' } } }
   }
 
   async request(method, path, body, timeoutMs = 15000) {
@@ -576,14 +643,14 @@ class ElasticsearchDriver {
     const version = String(info.version?.number ?? '')
     this.version = version
     let indices = []
-    try { indices = await this.request('GET', `/_cat/indices/${encodeURIComponent(this.indexPattern)}?format=json&h=index`) } catch {}
+    try { indices = await this.request('GET', `/_cat/indices/${esPath(this.indexPattern.split(','))}?format=json&h=index`) } catch {}
     let readOnly = null
     const grants = []
     try {
-      const priv = await this.request('POST', '/_security/user/_has_privileges', { index: [{ names: [this.indexPattern], privileges: ['write', 'delete', 'manage'] }] })
-      const p = Object.values(priv.index ?? {})[0] ?? {}
-      readOnly = !(p.write || p.delete || p.manage)
-      grants.push(`write=${p.write} delete=${p.delete} manage=${p.manage}`)
+      const priv = await this.request('POST', '/_security/user/_has_privileges', { index: [{ names: this.indexPattern.split(','), privileges: ['write', 'delete', 'manage'] }] })
+      const permissions = Object.values(priv.index ?? {})
+      readOnly = permissions.length ? !permissions.some(p => p.write || p.delete || p.manage) : null
+      for (const p of permissions.slice(0, 12)) grants.push(`write=${p.write} delete=${p.delete} manage=${p.manage}`)
     } catch {
       grants.push('security disabled or privileges API unavailable')
     }
@@ -602,29 +669,61 @@ class ElasticsearchDriver {
   async introspect(timeoutMs) {
     const info = await this.request('GET', '/', undefined, timeoutMs)
     this.version = String(info.version?.number ?? '')
-    const cat = await this.request('GET', `/_cat/indices/${encodeURIComponent(this.indexPattern)}?format=json&h=index,docs.count,status`, undefined, timeoutMs)
-    const visible = cat.filter(i => !String(i.index).startsWith('.')).sort((a, b) => String(a.index).localeCompare(String(b.index))).slice(0, 300)
+    const targets = this.indexPattern.split(',').map(s => s.trim())
+    if (!targets.every(esUserName)) throw new DriverError('es/resource', '无效的索引或别名')
+    const path = esPath(targets)
+    const all = targets.length === 1 && targets[0] === '*'
+    let cat
+    try {
+      cat = await this.request('GET', `/_cat/indices/${path}?format=json&h=index,docs.count,status`, undefined, timeoutMs)
+    } catch (error) {
+      // CAT is optional for aliases and explicit targets. The mapping endpoint
+      // resolves them and supplies the actual read/permission error if needed.
+      if (error.code !== 'es/auth' && (all || error.code !== 'es/error')) throw error
+      cat = all ? (await this.listResources('indices')).map(index => ({ index })) : []
+    }
+    const visible = cat.filter(i => esUserName(i.index) && i.status !== 'close').sort((a, b) => a.index.localeCompare(b.index)).slice(0, 300)
+    const counts = new Map(visible.map(i => [i.index, i['docs.count'] == null ? null : Number(i['docs.count'])]))
     const tables = []
     const columns = []
-    const indexes = []
-    if (visible.length) {
-      const mappings = await this.request('GET', `/${visible.map(i => encodeURIComponent(i.index)).join(',')}/_mapping`, undefined, timeoutMs)
-      for (const idx of visible) {
-        const props = mappings[idx.index]?.mappings?.properties ?? {}
-        tables.push({ name: idx.index, type: 'TABLE', rows: idx['docs.count'] === null ? null : Number(idx['docs.count']), comment: mappings[idx.index]?.mappings?._meta?.description ?? '' })
-        const walk = (properties, prefix) => {
-          for (const [field, spec] of Object.entries(properties ?? {})) {
-            const name = prefix ? `${prefix}.${field}` : field
-            if (spec.properties) { walk(spec.properties, name); continue }
-            const t = spec.type ?? 'object'
-            const dataType = ES_NUM.has(t) ? (t === 'long' || t === 'unsigned_long' ? 'bigint' : t === 'integer' || t === 'short' || t === 'byte' ? 'int' : 'double')
-              : t === 'date' || t === 'date_nanos' ? 'datetime' : t === 'boolean' ? 'tinyint' : t === 'keyword' || t === 'constant_keyword' || t === 'wildcard' ? 'varchar' : t === 'text' || t === 'match_only_text' ? 'text' : t
-            columns.push({ table: idx.index, name, dataType, columnType: t + (spec.fields?.keyword ? ' (+keyword)' : ''), nullable: true, key: name === '_id' ? 'PRI' : '', comment: spec.meta?.description ?? '', ...(t === 'boolean' ? { columnType: 'tinyint(1)' } : {}) })
-            if (t !== 'text') indexes.push({ table: idx.index, name: `${name}`, unique: false, column: name })
-          }
+    if (all && !visible.length) return { version: this.version, tables, columns, foreignKeys: [], indexes: [] }
+    const mappings = await this.request('GET', `/${all ? esPath([...counts.keys()]) : path}/_mapping`, undefined, timeoutMs)
+    const names = Object.keys(mappings).sort()
+    if (names.some(n => !esUserName(n))) throw new DriverError('es/resource', '请选择不包含系统索引的范围')
+    const fields = new Map(names.map(name => [name, esColumns(mappings[name]?.mappings?.properties)]))
+    // Keep every field for policy checks, including conflicts. A filtered alias
+    // must be queried by its own name; never expose its backing indices as
+    // additional tables unless directly selected by name or pattern.
+    const include = new Set()
+    const view = (name, indices) => {
+      if (!indices.length) return
+      tables.push({ name, type: 'VIEW', rows: null, comment: '', indices })
+      const union = new Map()
+      for (const index of indices) {
+        for (const field of fields.get(index)) {
+          const prev = union.get(field.name)
+          if (!prev) union.set(field.name, { ...field, table: name })
+          else if (prev.columnType !== field.columnType) prev.dataType = prev.columnType = 'conflict'
         }
-        walk(props, '')
       }
+      for (const field of union.values()) columns.push(field)
+    }
+    const aliases = targets.length > 1 && targets.some(t => !fields.has(t))
+      ? await this.request('GET', `/${path}/_alias`, undefined, timeoutMs) : null
+    for (const target of targets) {
+      if (fields.has(target)) { include.add(target); continue }
+      const pattern = new RegExp(`^${target.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.')}$`)
+      const resolved = aliases ? names.filter(n => pattern.test(n) || Object.keys(aliases[n]?.aliases ?? {}).some(a => pattern.test(a))) : names
+      if (aliases && !resolved.length) throw new DriverError('es/resource', '索引范围已变化，请重新获取表结构')
+      if (!all) view(target, resolved)
+      if (/[*?]/.test(target)) {
+        for (const n of resolved) if (pattern.test(n)) include.add(n)
+      }
+    }
+    if (targets.length > 1) view(this.indexPattern, names)
+    for (const name of [...include].sort().slice(0, 300)) {
+      tables.push({ name, type: 'TABLE', rows: counts.get(name) ?? null, comment: mappings[name]?.mappings?._meta?.description ?? '' })
+      for (const field of fields.get(name)) columns.push({ table: name, ...field })
     }
     return { version: this.version, tables, columns, foreignKeys: [], indexes: [] }
   }
@@ -632,6 +731,7 @@ class ElasticsearchDriver {
   async query(sql, { timeoutMs, maxRows }) {
     const fetchSize = Math.min(Math.max(maxRows + 1, 1), 10000)
     const body = { query: sql, fetch_size: fetchSize, request_timeout: `${Math.ceil(timeoutMs / 1000)}s`, page_timeout: '30s', time_zone: this.conf.timezone && this.conf.timezone !== 'local' ? this.conf.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone }
+    if (this.conf.queryScope?.lookbackMinutes != null) body.filter = this.timeFilter()
     const res = await this.request('POST', '/_sql?format=json', body, timeoutMs + 3000)
     const rows = [...(res.rows ?? [])]
     let cursor = res.cursor
@@ -648,12 +748,14 @@ class ElasticsearchDriver {
   }
 
   async explain(sql, { timeoutMs }) {
-    const res = await this.request('POST', '/_sql/translate', { query: sql }, timeoutMs)
+    const filter = this.timeFilter()
+    const res = await this.request('POST', '/_sql/translate', { query: sql, ...(filter ? { filter } : {}) }, timeoutMs)
     return { plan: [{ translated_query_dsl: JSON.stringify(res) }], scans: [] }
   }
 
   async sampleColumn(table, column) {
-    const res = await this.request('POST', `/${encodeURIComponent(table)}/_search`, { size: 0, aggs: { v: { terms: { field: column, size: 13 } } } }, 5000)
+    const query = this.timeFilter()
+    const res = await this.request('POST', `/${esPath(table.split(','))}/_search`, { size: 0, ...(query ? { query } : {}), aggs: { v: { terms: { field: column, size: 13 } } } }, 5000)
     return (res.aggregations?.v?.buckets ?? []).map(b => ({ value: b.key_as_string ?? b.key, count: b.doc_count }))
   }
 
@@ -679,7 +781,7 @@ export async function createDriver(conf) {
   if (conf.type === 'sqlite') {
     const { SqliteDriver, useErrorClass } = await import('./sqlite-driver.js')
     useErrorClass(DriverError)
-    return new SqliteDriver({ file: conf.file })
+    return new SqliteDriver({ file: conf.file, queryScope: conf.queryScope })
   }
   let tunnel
   let effective = conf

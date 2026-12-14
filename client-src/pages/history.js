@@ -15,9 +15,13 @@
       }
       const statusBadge = (s) => h('span', { className: `n2s-badge ${s === 'error' ? 'err' : s === 'blocked' ? 'warn' : 'ok'}` }, t(`hist.status.${s ?? 'ok'}`))
       const exportCsv = () => {
-        const cols = ['time', 'datasource', 'source', 'status', 'title', 'rows', 'elapsedMs', 'sessionId', 'sql', 'error']
+        const cols = ['time', 'datasource', 'source', 'status', 'title', 'rows', 'elapsedMs', 'sessionId', 'sql', 'error', 'project', 'logstore', 'lookbackMinutes', 'database', 'schema', 'table', 'indices', 'timeField']
         const esc = (v) => { const x = v === undefined || v === null ? '' : String(v); return /[",\n\r]/.test(x) ? `"${x.replace(/"/g, '""')}"` : x }
-        const text = '\ufeff' + [cols.join(','), ...rows.map(r => [new Date(r.at).toISOString(), r.datasourceName ?? r.datasourceId, r.source, r.status ?? 'ok', r.title, r.rows, r.elapsedMs, r.sessionId, r.sql, r.error].map(esc).join(','))].join('\r\n')
+        const text = '\ufeff' + [cols.join(','), ...rows.map(r => {
+          const scope = recordScope(r)
+          return [new Date(r.at).toISOString(), r.datasourceName ?? r.datasourceId, r.source, r.status ?? 'ok', r.title, r.rows, r.elapsedMs, r.sessionId, r.sql, r.error,
+            scope?.project, scope?.logstore ?? r.logstore, scope?.lookbackMinutes, scope?.database, scope?.schema, scope?.table, scope?.indices?.join(','), scope?.timeField].map(esc).join(',')
+        })].join('\r\n')
         download(`nl2sql-audit-${new Date().toISOString().slice(0, 10)}.csv`, new Blob([text], { type: 'text/csv;charset=utf-8' }))
       }
       const stats = useMemo(() => {
@@ -48,12 +52,14 @@
         !list.loading && rows.length === 0 && h('div', { className: 'n2s-empty' }, h('h3', null, t('hist.empty')), h('div', null, t('hist.emptyHint'))),
         rows.length > 0 && h('div', { className: 'n2s-hist', role: 'list' }, rows.map(r => {
           const isOpen = open === r.id
+          const scopeLabel = scopeSummary(t, recordScope(r)) || r.logstore
           return h('div', { key: r.id ?? `${r.at}`, className: 'n2s-hist-row', role: 'listitem' },
             h('div', { className: 'n2s-hist-head' },
             h('button', { type: 'button', className: 'n2s-hist-main', 'aria-expanded': isOpen, onClick: () => setOpen(isOpen ? null : r.id) },
               statusDot(r.status),
               h('span', { className: 'n2s-hist-what' },
                 h('span', { className: `n2s-hist-title ${r.title ? '' : 'none'}` }, r.title || r.error?.slice(0, 80) || t('hist.untitled')),
+                scopeLabel && h('span', { className: 'n2s-small n2s-muted n2s-ellipsis', title: scopeLabel }, scopeLabel),
                 h('span', { className: 'n2s-hist-sql', title: oneLine(r.sql).slice(0, 400) }, oneLine(r.sql).slice(0, 300))),
               h('span', { className: 'n2s-hist-when' }, h('span', { title: new Date(r.at).toLocaleString(uiLocale()) }, rel(r.at)), h('span', { className: 'src' }, `${sourceLabel(t, r.source)} · ${r.datasourceName ?? ''}`)),
               h('span', { className: 'n2s-hist-num' }, r.rows !== undefined ? fmt(t, 'result.rows', { count: r.rows }) : '—', h('br'), r.elapsedMs !== undefined ? `${r.elapsedMs} ms` : ''),
@@ -61,6 +67,7 @@
             h('button', { type: 'button', className: 'n2s-iconbtn n2s-rowdel', title: t('hist.deleteOne'), 'aria-label': `${t('hist.deleteOne')}: ${r.title || t('hist.untitled')}`, onClick: () => removeRow(r) }, Icon.trash(14))),
             isOpen && h('div', { className: 'n2s-hist-detail' },
               r.error && h('div', { className: `n2s-notice ${r.status === 'blocked' ? 'warn' : 'err'}` }, r.error),
+              scopeLabel && h('code', { className: 'n2s-small', style: { overflowWrap: 'anywhere' } }, scopeLabel),
               h('div', { style: { position: 'relative' } },
                 h('pre', { className: 'n2s-code', style: { maxHeight: 220, paddingRight: 44 } }, prettySql(r.sql)),
                 h('button', { type: 'button', className: 'n2s-iconbtn', style: { position: 'absolute', top: 6, right: 6 }, title: t('result.copy'), 'aria-label': t('result.copy'), onClick: () => navigator.clipboard?.writeText(r.sql) }, Icon.copy(14))),
@@ -72,7 +79,7 @@
                   type: 'button', className: 'n2s-btn small',
                   onClick: async () => {
                     setRerun({ id: r.id, busy: true })
-                    try { setRerun({ id: r.id, result: await call('runQuery', { sql: r.sql, datasourceId: r.datasourceId, title: r.title, confirmScan: r.status !== 'blocked' }) }) } catch (e) { setRerun({ id: r.id, error: e.message }) }
+                    try { setRerun({ id: r.id, result: await call('runQuery', { sql: r.sql, datasourceId: r.datasourceId, originalResultId: r.resultId, ...scopeFields(recordScope(r)), title: r.title, confirmScan: r.status !== 'blocked' }) }) } catch (e) { setRerun({ id: r.id, error: e.message }) }
                   },
                 }, Icon.refresh(13), t('result.rerun')),
                 h('button', { type: 'button', className: 'n2s-btn small ghost danger-text', onClick: () => removeRow(r) }, Icon.trash(13), t('ds.delete'))),

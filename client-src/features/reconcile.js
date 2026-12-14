@@ -15,10 +15,14 @@
     }
 
     /** Definition as sent to the server: empty rows dropped, numbers parsed. */
-    function rcPayload(form) {
+    function rcPayload(form, datasources) {
+      const scoped = side => {
+        const ds = datasources.find(d => d.id === side.datasourceId)
+        return { datasourceId: side.datasourceId, sql: side.sql, ...scopeFields(taskScope(ds, side)) }
+      }
       return {
         ...(form.id ? { id: form.id } : {}),
-        name: form.name, left: form.left, right: form.right,
+        name: form.name, left: scoped(form.left), right: scoped(form.right),
         keys: form.keys.filter(k => k.left.trim()).map(k => ({ left: k.left.trim(), right: (k.right || k.left).trim() })),
         compare: form.compare.filter(c => c.left.trim()).map(c => ({ left: c.left.trim(), right: (c.right || c.left).trim(), tolerance: c.tolerance === '' || c.tolerance === undefined ? 0 : Number(c.tolerance), relative: Boolean(c.relative) })),
         options: form.options, schedule: form.schedule, channelId: form.channelId || null, notifyOn: form.notifyOn,
@@ -61,12 +65,14 @@
         cur && h('div', { style: { marginTop: 8 } }, cur.rows ? h(ResultView, { key: cur.resultId, t, result: cur, compact: true, onPinned: { hidden: true } }) : h('div', { className: 'n2s-faint' }, t('result.expired'))))
     }
 
-    function RcSidePane({ t, title, side, datasources, onChange }) {
+    function RcSidePane({ t, title, side, datasources, onChange, disabled }) {
+      const ds = datasources.find(d => d.id === side.datasourceId)
       return h('div', { className: 'n2s-rc-pane' },
         h('div', { className: 'n2s-rc-pane-title' }, title),
         h('label', { className: 'n2s-field' }, h('span', null, t('ds.select')),
-          h('select', { className: 'n2s-select', value: side.datasourceId, onChange: e => onChange({ ...side, datasourceId: e.target.value }) },
+          h('select', { className: 'n2s-select', value: side.datasourceId, disabled, onChange: e => onChange({ datasourceId: e.target.value, sql: side.sql }) },
             h('option', { value: '' }, '—'), datasources.map(d => h('option', { key: d.id, value: d.id }, d.name)))),
+        h(TaskScopePicker, { t, ds, disabled, scope: taskScope(ds, side), onApply: scope => onChange({ ...side, ...scopeFields(scope) }) }),
         h('label', { className: 'n2s-field' }, h('span', null, 'SQL'),
           h('textarea', { className: 'n2s-textarea n2s-mono', spellCheck: false, rows: 6, value: side.sql, onChange: e => onChange({ ...side, sql: e.target.value }), placeholder: 'SELECT order_no, amount FROM orders WHERE DATE(created_at) = CURDATE() - INTERVAL 1 DAY' })))
     }
@@ -80,25 +86,37 @@
       const [error, setError] = useState(null)
       const [dry, setDry] = useState(null)
       const [busy, runBusy] = useBusy()
-      const patch = (p) => setForm(f => ({ ...f, ...p }))
+      const ready = [form.left, form.right].every(side => {
+        const ds = datasources.find(d => d.id === side.datasourceId)
+        return ds && scopeReady(ds, taskScope(ds, side))
+      })
+      const trial = useRef(0)
+      const patch = (p) => {
+        if (p.left || p.right) { trial.current++; setDry(null); setError(null) }
+        setForm(f => ({ ...f, ...p }))
+      }
       const setList = (key, i, p) => setForm(f => ({ ...f, [key]: f[key].map((x, j) => (j === i ? { ...x, ...p } : x)) }))
       const addRow = (key, row) => setForm(f => ({ ...f, [key]: [...f[key], row] }))
       const delRow = (key, i) => setForm(f => ({ ...f, [key]: f[key].filter((_, j) => j !== i) }))
       const save = () => runBusy(async () => {
         setError(null)
-        try { await call('saveReconcile', rcPayload(form)); notify(t('rc.saved'), 'ok'); onDone() } catch (e) { setError(e.message) }
+        try { await call('saveReconcile', rcPayload(form, datasources)); notify(t('rc.saved'), 'ok'); onDone() } catch (e) { setError(e.message) }
       })
       const dryRun = async () => {
-        if (dry?.busy) return
+        if (dry?.busy || !ready) return
+        const id = ++trial.current
         setDry({ busy: true })
-        try { setDry({ out: await call('runReconcile', { definition: { ...rcPayload(form), name: form.name || t('rc.dryRun') } }) }) } catch (e) { setDry({ error: e.message }) }
+        try {
+          const out = await call('runReconcile', { definition: { ...rcPayload(form, datasources), name: form.name || t('rc.dryRun') } })
+          if (id === trial.current) setDry({ out })
+        } catch (e) { if (id === trial.current) setDry({ error: e.message }) }
       }
       const colInput = (value, onChange, ph, label) => h('input', { className: 'n2s-input', value, placeholder: ph, 'aria-label': label, onChange: e => onChange(e.target.value) })
       return h('div', { className: 'n2s-card n2s-rc-editor', style: { marginBottom: 12 } },
         h('label', { className: 'n2s-field' }, h('span', null, t('rc.name')), h('input', { className: 'n2s-input', value: form.name, onChange: e => patch({ name: e.target.value }), placeholder: t('rc.namePh') })),
         h('div', { className: 'n2s-rc-panes' },
-          h(RcSidePane, { t, title: t('rc.left'), side: form.left, datasources, onChange: (left) => patch({ left }) }),
-          h(RcSidePane, { t, title: t('rc.right'), side: form.right, datasources, onChange: (right) => patch({ right }) })),
+          h(RcSidePane, { t, title: t('rc.left'), side: form.left, datasources, disabled: busy, onChange: (left) => patch({ left }) }),
+          h(RcSidePane, { t, title: t('rc.right'), side: form.right, datasources, disabled: busy, onChange: (right) => patch({ right }) })),
         h('div', { className: 'n2s-field full' }, h('span', null, t('rc.keys')), h('span', { className: 'n2s-faint n2s-small' }, t('rc.keysHint')),
           form.keys.map((k, i) => h('div', { key: i, className: 'n2s-rc-maprow' },
             colInput(k.left, v => setList('keys', i, { left: v }), t('rc.leftCol'), `${t('rc.keys')} ${i + 1} ${t('rc.left')}`),
@@ -128,8 +146,8 @@
         error && h('div', { className: 'n2s-notice err', style: { marginTop: 10 } }, error),
         h('div', { className: 'n2s-row', style: { marginTop: 12, justifyContent: 'flex-end' } },
           h('button', { type: 'button', className: 'n2s-btn ghost', onClick: onCancel }, t('ds.cancel')),
-          h('button', { type: 'button', className: 'n2s-btn', disabled: dry?.busy, onClick: dryRun }, dry?.busy ? h('span', { className: 'n2s-spin' }) : null, t('rc.dryRun')),
-          h('button', { type: 'button', className: 'n2s-btn primary', disabled: busy, onClick: save }, busy ? h('span', { className: 'n2s-spin' }) : null, t('ds.save'))),
+          h('button', { type: 'button', className: 'n2s-btn', disabled: !ready || dry?.busy, onClick: dryRun }, dry?.busy ? h('span', { className: 'n2s-spin' }) : null, t('rc.dryRun')),
+          h('button', { type: 'button', className: 'n2s-btn primary', disabled: !ready || busy, onClick: save }, busy ? h('span', { className: 'n2s-spin' }) : null, t('ds.save'))),
         dry?.error && h('div', { className: 'n2s-notice err', style: { marginTop: 10 } }, dry.error),
         dry?.out && h('div', { className: 'n2s-rc-dry' }, h('div', { className: 'n2s-rc-pane-title' }, t('rc.dryResult')), h(ReconcileOutcome, { t, out: dry.out })))
     }
@@ -160,6 +178,7 @@
       const runs = useAsync(() => call('reconcileRuns', { id: historyOf ?? undefined, limit: 50 }), [historyOf, list.value])
       const [running, setRunning] = useState(null)
       const jobs = list.value ?? []
+      const sideLabel = (name, side) => [name, scopeSummary(t, recordScope(side))].filter(Boolean).join(' · ')
       const runNow = async (job) => {
         if (running) return
         setRunning(job.id)
@@ -185,7 +204,7 @@
             h('div', { className: 'n2s-row', style: { gap: 6 } }, h('span', { className: 'n2s-list2-title' }, j.name),
               j.schedule?.enabled ? h('span', { className: 'n2s-badge' }, fmt(t, 'rc.dailyAt', { time: j.schedule.time })) : h('span', { className: 'n2s-badge' }, t('rc.manual')),
               j.channelName && h('span', { className: 'n2s-badge' }, Icon.send(11), j.channelName)),
-            h('div', { className: 'n2s-list2-sub' }, `${j.leftName} ⇄ ${j.rightName} · ${colon(t('rc.keys'))}${joinList(j.keys.map(k => (k.left === k.right ? k.left : `${k.left}/${k.right}`)))}`),
+            h('div', { className: 'n2s-list2-sub' }, `${sideLabel(j.leftName, j.left)} ⇄ ${sideLabel(j.rightName, j.right)} · ${colon(t('rc.keys'))}${joinList(j.keys.map(k => (k.left === k.right ? k.left : `${k.left}/${k.right}`)))}`),
             j.lastRun && h('div', { className: 'n2s-list2-sub' }, `${rcTime(j.lastRun.at)} · `, j.lastRun.status === 'error' ? h('span', { style: { color: 'var(--n2s-err)' } }, j.lastRun.error) : rcDiffText(t, j.lastRun))),
           h('div', { className: 'n2s-list2-side' }, h(RcStatus, { t, run: j.lastRun })),
           h('div', { className: 'n2s-row', style: { gap: 2, flexWrap: 'nowrap' } },
@@ -237,7 +256,7 @@
         if (!settled) return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-spin n2s-muted' }), h('span', { className: 'n2s-muted' }, t('rc.toolRunning')), h('span', null, title)))
         if (block.isError) return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-badge err' }, t('tool.failed')), h('span', null, title)), h('div', { className: 'n2s-notice err', style: { marginTop: 8 } }, block.content?.map(c => (c.type === 'text' ? c.text : '')).join('\n')))
         return h('div', { className: 'n2s-toolcard' },
-          h('div', { className: 'n2s-row', style: { marginBottom: 8 } }, h('span', { style: { fontWeight: 500 } }, meta?.title ?? title), meta?.left && h('span', { className: 'n2s-badge' }, `${meta.left.datasourceName} ⇄ ${meta.right.datasourceName}`)),
+          h('div', { className: 'n2s-row', style: { marginBottom: 8 } }, h('span', { style: { fontWeight: 500 } }, meta?.title ?? title), meta?.left && h('span', { className: 'n2s-badge' }, `${meta.left.label || meta.left.datasourceName} ⇄ ${meta.right.label || meta.right.datasourceName}`)),
           !meta?.summary ? null : !results ? h('span', { className: 'n2s-spin n2s-muted' }) : h(ReconcileOutcome, { t, out: { ...meta, results } }))
       }
     }

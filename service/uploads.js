@@ -236,6 +236,8 @@ export const methods = {
       }
     }
     if (results.some(r => r.ok)) {
+      this.clearQueryCaches(ds2.id)
+      ds2.updatedAt = Date.now()
       await this.analyzeSchema(ds2.id, { refresh: true })
       if (uploadId) await this.discardUpload(uploadId)
     }
@@ -255,6 +257,8 @@ export const methods = {
     if (ds.type !== 'sqlite') throw new UserError('nl2sql/invalid', '不是本地文件数据源')
     await this.closeDriver(ds.id)
     dropTable({ file: ds.file, table })
+    this.clearQueryCaches(ds.id)
+    ds.updatedAt = Date.now()
     await this.analyzeSchema(ds.id, { refresh: true })
     return this.listFileTables(ds.id)
   },

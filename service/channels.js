@@ -341,7 +341,11 @@ export const methods = {
       title: clip(String(title || resolved[0]?.title || '').trim() || '数据问答', 100),
       text: body,
       chartMode: modes.includes(chartMode) ? chartMode : modes.includes(c.chartMode) ? c.chartMode : modes[0],
-      results: resolved.map(r => ({ ...pick(r, ['title', 'columns', 'rows', 'rowCount', 'truncated', 'chart', 'sql', 'filters', 'error', ...(found.kind.capabilities?.buttons ? ['actions'] : [])]), ...(r.title ? { title: clip(String(r.title), 100) } : {}) })),
+      results: resolved.map(r => {
+        const scope = this.scopeLabel(r.queryScope ?? r.slsScope)
+        const heading = scope ? [scope, r.title].filter(Boolean).join(' · ') : r.title
+        return { ...pick(r, ['title', 'columns', 'rows', 'rowCount', 'truncated', 'chart', 'sql', 'filters', 'error', ...(found.kind.capabilities?.buttons ? ['actions'] : [])]), ...(heading ? { title: clip(String(heading), 100) } : {}) }
+      }),
       includeSql: Boolean(includeSql),
       mentionAll: mentionAll ?? /<at\s+id\s*=\s*["']?all["']?\s*>/i.test(body),
       ...(template ? { template } : {}),

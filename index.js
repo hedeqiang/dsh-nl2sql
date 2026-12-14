@@ -13,6 +13,9 @@ import { DIALECTS } from './drivers.js'
 import { ResultStore } from './store.js'
 import * as shared from './service/shared.js'
 import { methods as m0 } from './service/datasources.js'
+import { methods as mScope } from './service/query-scope.js'
+import { registerScopeTool, QUERY_SCOPE_PARAM } from './service/scope-tool.js'
+import { methods as mSls } from './service/sls-scope.js'
 import { methods as m1 } from './service/access.js'
 import { methods as m2 } from './service/schema.js'
 import { methods as m3 } from './service/query.js'
@@ -67,6 +70,7 @@ class Nl2SqlService {
       console.warn('nl2sql: result store unavailable, results stay in memory: %s', error.message)
     }
     this.records = new Records(this.store, () => this.state.settings.retention)
+    const scoped = this.migrateQueryScopes()
     // Staged uploads older than one hour are removed on start and on every new upload.
     this.cleanupUploads().catch(() => {})
     // One-time migration: growing logs move from state.json into SQLite.
@@ -88,7 +92,7 @@ class Nl2SqlService {
         return
       }
     }
-    if (migrated) await this.save()
+    if (migrated || scoped) await this.save()
   }
 
   /** Keep the legacy `dashboard` / `dashboardFilters` fields pointing at the current dashboard. */
@@ -109,6 +113,8 @@ class Nl2SqlService {
     if (ids.length > keep) for (const id of ids.slice(0, ids.length - keep)) { delete this.state.sessions[id]; delete this.state.sessionActors?.[id]; delete this.state.evalExclusions?.[id] }
     for (const id of Object.keys(this.state.sessionActors ?? {})) if (!(id in (this.state.sessions ?? {}))) delete this.state.sessionActors[id]
     for (const id of Object.keys(this.state.evalExclusions ?? {})) if (!(id in (this.state.sessions ?? {}))) delete this.state.evalExclusions[id]
+    for (const id of Object.keys(this.state.queryScopes ?? {})) if (!Object.hasOwn(this.state.sessions, id)) delete this.state.queryScopes[id]
+    for (const id of Object.keys(this.state.slsScopes ?? {})) if (!Object.hasOwn(this.state.sessions, id)) delete this.state.slsScopes[id]
     this.pruneBotConversations()
   }
 
@@ -166,8 +172,74 @@ class Nl2SqlService {
   }
 
 }
-for (const m of [m0, m1, m2, m3, m4, m5, mChannels, m6, m7, m8, m9, m10, mSuggest, ...FEATURES.map(f => f.methods)]) Object.defineProperties(Nl2SqlService.prototype, Object.getOwnPropertyDescriptors(m))
+for (const m of [m0, mSls, mScope, m1, m2, m3, m4, m5, mChannels, m6, m7, m8, m9, m10, mSuggest, ...FEATURES.map(f => f.methods)]) Object.defineProperties(Nl2SqlService.prototype, Object.getOwnPropertyDescriptors(m))
 const DATASOURCE_PARAM = { type: 'string', description: 'Data source id or name. Omit to use the one bound to this session.' }
+const SLS_PARAMS = {
+  project: { type: 'string', description: 'SLS Project for this call only. Include logstore when changing Project.' },
+  logstore: { type: 'string', description: 'SLS Logstore for this call only. Defaults to the session selection in the same Project.' },
+  lookbackMinutes: { type: 'integer', minimum: 1, maximum: 43200, description: 'SLS default lookback for this call in minutes. Explicit SQL time bounds take precedence.' },
+}
+
+function slsOverride(args) {
+  const scope = pick(args, Object.keys(SLS_PARAMS))
+  return Object.keys(scope).length ? scope : undefined
+}
+
+const SCOPE_PARAMS = { ...SLS_PARAMS, queryScope: QUERY_SCOPE_PARAM }
+function scopeOverride(args = {}) {
+  const legacy = slsOverride(args)
+  if (legacy && args.queryScope) throw new UserError('nl2sql/invalid', '请在 queryScope 或顶层字段中指定范围，不能同时指定两处')
+  return args.queryScope ?? legacy
+}
+
+function registerSlsTool(tools, service, wrap) {
+  tools.register({
+    name: 'nl2sql_sls',
+    description: 'Inspect or select Alibaba Cloud SLS resources on one connection. For multiple targets, pass each target directly to nl2sql_schema and nl2sql_query without switching the session.',
+    parameters: {
+      type: 'object', required: ['action'], additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['current', 'projects', 'logstores', 'use'], description: 'current shows scope. projects and logstores list accessible names. use changes this session only.' },
+        datasource: DATASOURCE_PARAM,
+        project: { type: 'string', description: 'Project for logstores or use. Defaults to the selected Project.' },
+        logstore: { type: 'string', description: 'For use. Required when changing Project.' },
+        lookbackMinutes: { type: 'integer', minimum: 1, maximum: 43200, description: 'For use. Set the session default lookback in minutes.' },
+        search: { type: 'string', description: 'Filter names by case-insensitive substring.' },
+        offset: { type: 'integer', minimum: 0, description: 'For lists, continue from nextOffset.' },
+      },
+    },
+    output: {
+      schema: { type: 'object' }, render: (_args, value) => textBlock(JSON.stringify(value)),
+      presentationMeta: (args, value) => args.action === 'use' ? { datasourceId: value.datasourceId, slsScope: value.slsScope, slsScopeChanged: true } : null,
+    },
+    isConcurrencySafe: args => args?.action !== 'use',
+    presentCall: args => ({ card: 'generic', title: ({ current: '当前 SLS 范围', projects: '列出 SLS Project', logstores: '列出 SLS Logstore', use: '切换会话 SLS 范围' })[args?.action] ?? 'SLS', kind: args?.action === 'use' ? 'edit' : 'read' }),
+    execute: wrap(async (args, exec) => {
+      const sessionId = exec.agent?.id
+      const ds = service.datasourceForSession(sessionId, args.datasource)
+      service.assertAccess(service.actorFor(sessionId), ds)
+      if (ds.type !== 'sls') throw new UserError('nl2sql/invalid', '请先选择 SLS 数据源，或使用 datasource 指定 SLS 连接。')
+      const base = { datasourceId: ds.id, datasource: ds.name }
+      const slsScope = service.slsScopeOf(ds)
+      if (args.action === 'current') return { ...base, slsScope }
+      if (args.action === 'use') {
+        const scope = slsOverride(args)
+        if (!sessionId || !scope) throw new UserError('nl2sql/invalid', '切换 SLS 范围需要会话和 Project、Logstore 或查询时间范围。')
+        const info = await service.setSlsScope({ sessionId, datasourceId: ds.id, slsScope: scope })
+        return { ...base, slsScope: info.slsScope }
+      }
+      if (!['projects', 'logstores'].includes(args.action)) throw new UserError('nl2sql/invalid', '请选择 current、projects、logstores 或 use。')
+      const project = args.action === 'logstores' ? (args.project ?? slsScope?.project)?.trim() : undefined
+      if (args.action === 'logstores' && !project) throw new UserError('nl2sql/invalid', '请指定 Project，或先用 nl2sql_sls action=projects 查找项目。')
+      const names = await service.discoverSls({ sessionId, datasourceId: ds.id, project })
+      const search = args.search?.trim().toLowerCase()
+      const matches = search ? names.filter(name => name.toLowerCase().includes(search)) : names
+      const offset = args.offset ?? 0
+      const page = matches.slice(offset, offset + 100)
+      return { ...base, ...(project ? { project } : {}), [args.action]: page, total: matches.length, nextOffset: offset + page.length < matches.length ? offset + page.length : null }
+    }),
+  })
+}
 
 function textBlock(text) {
   return [{ type: 'text', text }]
@@ -183,9 +255,11 @@ function registerTools(ctx, service) {
     }
   }
 
+  registerSlsTool(tools, service, wrap)
+  registerScopeTool(tools, service, wrap, DATASOURCE_PARAM, SCOPE_PARAMS.queryScope, textBlock)
   tools.register({
     name: 'nl2sql_datasource',
-    description: 'List the configured enterprise data sources (MySQL, PostgreSQL, Elasticsearch, Alibaba Cloud SLS, SQLite) or choose the one this session queries. Data sources are created by the user in the Data Q&A page; you cannot create them or see passwords.',
+    description: 'List configured data sources or choose the one this session queries. Use nl2sql_scope to discover resources or switch the current session scope. Connections are created in Data Q&A.',
     parameters: {
       type: 'object',
       properties: {
@@ -199,24 +273,29 @@ function registerTools(ctx, service) {
       schema: { type: 'object' },
       render: (_args, value) => textBlock(JSON.stringify(value)),
     },
-    isConcurrencySafe: () => true,
+    isConcurrencySafe: args => args?.action !== 'use',
     presentCall: (args) => ({ card: 'generic', title: args?.action === 'use' ? `选择数据源 ${args?.datasource ?? ''}` : '列出数据源', kind: 'read' }),
     execute: wrap(async (args, exec) => {
       const sessionId = exec.agent?.id
-      const actor = sessionId ? service.state.sessionActors?.[sessionId] : undefined
+      const actor = service.actorFor(sessionId)
       const visible = service.listDatasources().filter(d => !Array.isArray(actor?.datasourceIds) || actor.datasourceIds.includes(d.id))
+      const describe = (d, keys) => {
+        const item = pick(d, keys)
+        const selected = service.datasourceForSession(sessionId, d.id)
+        return { ...item, database: selected.database, ...service.scopeFields(selected) }
+      }
       if (args.action === 'use') {
         if (!args.datasource) throw new Error('`datasource` is required for action=use')
         const ds = service.requireDatasource(args.datasource)
         service.assertAccess(actor, ds)
         // The agent tool binds only this session; the page's current data source is left alone.
         const info = await service.bindSession(sessionId, ds.id, { setCurrent: false })
-        return { bound: info.datasourceId, datasources: visible.map(d => pick(d, ['id', 'name', 'type', 'database', 'serverVersion'])) }
+        return { bound: info.datasourceId, datasources: visible.map(d => describe(d, ['id', 'name', 'type', 'database', 'serverVersion'])) }
       }
       const info = sessionId ? service.sessionInfo(sessionId) : null
       return {
         boundToSession: info?.boundDatasourceId ?? (actor ? null : service.state.current) ?? null,
-        datasources: visible.map(d => pick(d, ['id', 'name', 'type', 'host', 'database', 'serverVersion', 'description', 'schemaAnalyzedAt'])),
+        datasources: visible.map(d => describe(d, ['id', 'name', 'type', 'host', 'database', 'serverVersion', 'description', 'schemaAnalyzedAt'])),
       }
     }),
   })
@@ -228,6 +307,7 @@ function registerTools(ctx, service) {
       type: 'object',
       properties: {
         datasource: DATASOURCE_PARAM,
+        ...SCOPE_PARAMS,
         tables: { type: 'array', items: { type: 'string' }, description: 'Table names to describe in detail.' },
         sample: { type: 'string', description: 'One table name to fetch example rows from.' },
         refresh: { type: 'boolean', description: 'Re-read information_schema instead of the cached analysis.' },
@@ -243,13 +323,18 @@ function registerTools(ctx, service) {
     isConcurrencySafe: () => true,
     presentCall: (args) => ({ card: 'generic', title: args?.tables?.length ? `查看表结构 ${args.tables.join(', ')}` : args?.sample ? `样例数据 ${args.sample}` : '表结构概览', kind: 'read' }),
     execute: wrap(async (args, exec) => {
-      const ds = service.datasourceForSession(exec.agent?.id, args.datasource)
+      const sessionId = exec.agent?.id
+      const actor = service.actorFor(sessionId)
+      const base = service.datasourceForSession(sessionId, args.datasource)
+      const ds = service.scopedDatasource(base, scopeOverride(args), sessionId, actor)
+      const slsScope = service.slsScopeOf(ds)
+      const scopeText = slsScope ? `SLS Project ${slsScope.project} / Logstore ${slsScope.logstore} · default last ${slsScope.lookbackMinutes} minutes\n` : ''
       const schema = await service.visibleSchema(ds, { refresh: Boolean(args.refresh) })
       if (args.sample) {
-        const s = await service.sampleRows(ds, args.sample, 10, service.actorFor(exec.agent?.id))
-        return { datasource: ds.name, text: `${args.sample} sample rows\n${s.columns.join(' | ')}\n${s.rows.map(r => r.map(v => v === null ? 'NULL' : String(v)).join(' | ')).join('\n')}` }
+        const s = await service.sampleRows(ds, args.sample, 10, actor)
+        return { datasource: ds.name, ...service.scopeFields(ds), text: `${scopeText}${args.sample} sample rows\n${s.columns.join(' | ')}\n${s.rows.map(r => r.map(v => v === null ? 'NULL' : String(v)).join(' | ')).join('\n')}` }
       }
-      return { datasource: ds.name, tableCount: schema.tables.length, text: service.schemaForModel(schema, ds, args.tables, { question: typeof args.question === 'string' ? args.question : undefined }) }
+      return { datasource: ds.name, ...service.scopeFields(ds), tableCount: schema.tables.length, text: scopeText + service.schemaForModel(schema, ds, args.tables, { question: typeof args.question === 'string' ? args.question : undefined }) }
     }),
   })
 
@@ -274,7 +359,7 @@ function registerTools(ctx, service) {
 
   tools.register({
     name: 'nl2sql_query',
-    description: 'Execute ONE read-only SQL statement on the session data source, written in that source\'s dialect (see the dialect line of nl2sql_schema): MySQL (5.7 has no CTE/window functions; ONLY_FULL_GROUP_BY), PostgreSQL, Elasticsearch SQL (indices are tables, no JOINs), SLS SQL (one SELECT from the configured Logstore), or SQLite. Rows are capped and a server time limit applies. The full result is shown to the user as a table/chart in the conversation; you receive a resultId plus a summary or a few rows, depending on privacy settings. Prefer aggregated queries for charts.',
+    description: 'Execute ONE read-only SQL statement in the dialect reported by nl2sql_schema. MySQL 5.7 uses ONLY_FULL_GROUP_BY and has no CTE or window functions. Elasticsearch SQL has no JOINs. For SLS use one SELECT from the exact selected Logstore. Query multiple SLS targets with separate scoped calls. Results are capped and timed, with a resultId and a privacy-limited summary or rows. Prefer aggregates for charts.',
     parameters: {
       type: 'object',
       properties: {
@@ -282,6 +367,7 @@ function registerTools(ctx, service) {
         title: { type: 'string', description: 'Short human title for the result, in the user\'s language.' },
         show: { type: 'boolean', description: 'false = an intermediate / exploratory query collapsed in chat and omitted from the IM reply card (e.g. a lookup that found nothing, a probe of the wrong table). Default true.' },
         datasource: DATASOURCE_PARAM,
+        ...SCOPE_PARAMS,
         chart: chartParam,
         confirmScan: { type: 'boolean', description: 'Set true only after a scan-guard refusal when the user accepts a full scan of a large table.' },
       },
@@ -294,7 +380,7 @@ function registerTools(ctx, service) {
     isConcurrencySafe: () => true,
     presentCall: (args) => ({ card: 'generic', title: args?.title ? `查询：${args.title}` : '执行 SQL', kind: 'read' }),
     execute: wrap(async (args, exec) => {
-      const result = await service.runQuery({ sql: args.sql, datasourceId: args.datasource, sessionId: exec.agent?.id, title: args.title, chart: args.chart, source: 'agent', confirmScan: Boolean(args.confirmScan) })
+      const result = await service.runQuery({ sql: args.sql, datasourceId: args.datasource, queryScope: scopeOverride(args), sessionId: exec.agent?.id, title: args.title, chart: args.chart, source: 'agent', confirmScan: Boolean(args.confirmScan) })
       if (args.show === false) result.hidden = true
       return { model: service.modelView(result), display: displayMeta(result) }
     }),
@@ -364,6 +450,7 @@ function registerOverviewTool(ctx, service) {
         table: { type: 'string', description: 'Table (or Elasticsearch index / SLS Logstore) name exactly as listed by nl2sql_schema.' },
         pin: { type: 'boolean', description: 'Also pin every generated chart to the Data Q&A dashboard.' },
         datasource: DATASOURCE_PARAM,
+        ...SCOPE_PARAMS,
       },
       required: ['table'],
       additionalProperties: false,
@@ -381,7 +468,7 @@ function registerOverviewTool(ctx, service) {
         service.assertCanWriteSql(service.actorFor(exec.agent?.id), '生成自动概览')
         if (args.pin && service.actorFor(exec.agent?.id)) throw new Error('只有本机用户可以把图表固定到看板')
         const sessionId = exec.agent?.id
-        const { table, results } = await service.tableOverview({ datasourceId: ds.id, table: args.table, pin: Boolean(args.pin), sessionId, actor: service.actorFor(sessionId), source: 'agent' })
+        const { table, results } = await service.tableOverview({ datasourceId: ds.id, queryScope: scopeOverride(args), table: args.table, pin: Boolean(args.pin), sessionId, actor: service.actorFor(sessionId), source: 'agent' })
         return {
           model: { table, pinned: Boolean(args.pin), charts: results.map(r => (r.error ? { title: r.title, error: r.error } : { title: r.title, ...service.modelView(r) })) },
           display: { overview: true, table, results: results.map(r => (r.error ? { title: r.title, sql: r.sql, error: r.error } : displayMeta(r))) },
@@ -403,6 +490,7 @@ function registerKnowledgeTool(ctx, service) {
         action: { type: 'string', enum: ['search', 'save_example'], description: 'search or save_example.' },
         question: { type: 'string', description: 'The user question (search) or the question to store (save_example).' },
         sql: { type: 'string', description: 'save_example only: the verified read-only SQL.' },
+        ...SCOPE_PARAMS,
         datasource: DATASOURCE_PARAM,
       },
       required: ['action', 'question'],
@@ -413,15 +501,16 @@ function registerKnowledgeTool(ctx, service) {
     presentCall: (args) => ({ card: 'generic', title: args?.action === 'save_example' ? '保存样例问答' : '检索业务知识', kind: args?.action === 'save_example' ? 'edit' : 'search' }),
     execute: async (args, exec) => {
       try {
-        const ds = service.datasourceForSession(exec.agent?.id, args.datasource)
+        const base = service.datasourceForSession(exec.agent?.id, args.datasource)
+        const ds = service.scopedDatasource(base, scopeOverride(args), exec.agent?.id)
         if (args.action === 'save_example') {
           if (!args.sql) throw new UserError('nl2sql/invalid', '`sql` is required for save_example')
           const who = service.actorFor(exec.agent?.id)
           if (who && who.role !== 'admin') throw new Error('只有本机用户或管理员可以保存样例问答')
-          await service.saveKnowledgeItem({ datasourceId: ds.id, kind: 'example', item: { question: args.question, sql: args.sql } })
+          await service.saveKnowledgeItem({ datasourceId: ds.id, kind: 'example', item: { question: args.question, sql: args.sql, ...service.scopeFields(ds) } })
           return { saved: true, datasource: ds.name }
         }
-        const found = service.searchKnowledge(ds.id, args.question)
+        const found = service.searchKnowledge(ds.id, args.question, 5, ds)
         // Evaluation sessions must not see the reference answer they are graded against.
         const excluded = service.state.evalExclusions?.[exec.agent?.id]
         if (excluded) found.examples = found.examples.filter(e => e.id !== excluded)
@@ -440,6 +529,8 @@ function displayMeta(result) {
     hidden: result.hidden || undefined,
     datasourceId: result.datasourceId,
     datasourceName: result.datasourceName,
+    queryScope: result.queryScope,
+    slsScope: result.slsScope,
     title: result.title,
     sql: result.sql,
     rowCount: result.rowCount,
@@ -463,15 +554,19 @@ function registerRpc(ctx, service) {
     setCurrent: (p) => service.setCurrent(p.id),
     testConnection: (p) => service.testConnection(p),
     listSlsResources: (p) => service.listSlsResources(p),
-    analyzeSchema: (p) => service.annotatedSchema(p.id, { refresh: Boolean(p.refresh), ...(Array.isArray(p.tables) ? { tables: p.tables.slice(0, 200) } : {}) }),
+    discoverSls: (p) => service.discoverSls({ sessionId: p.sessionId, datasourceId: p.datasourceId, project: p.project }),
+    setQueryScope: p => service.setQueryScope(p),
+    discoverResources: p => service.discoverResources(p),
+    setSlsScope: (p) => service.setSlsScope({ sessionId: p.sessionId, datasourceId: p.datasourceId, slsScope: p.slsScope }),
+    analyzeSchema: (p) => service.annotatedSchema(p.id, { queryScope: p.queryScope, slsScope: p.slsScope, refresh: Boolean(p.refresh), ...(Array.isArray(p.tables) ? { tables: p.tables.slice(0, 200) } : {}) }),
     getSettings: () => service.getSettings(),
     saveSettings: (p) => service.saveSettings(p),
-    runQuery: (p) => service.runQuery({ sql: p.sql, datasourceId: p.datasourceId, sessionId: p.sessionId, title: p.title, chart: p.chart, source: 'ui', confirmScan: Boolean(p.confirmScan), useCache: Boolean(p.useCache) }),
+    runQuery: (p) => service.runQuery({ sql: p.sql, datasourceId: p.datasourceId, queryScope: service.replayScope(p), sessionId: p.sessionId, title: p.title, chart: p.chart, source: 'ui', confirmScan: Boolean(p.confirmScan), useCache: Boolean(p.useCache) }),
     getResult: (p) => service.getResult(p.resultId),
     sessionInfo: (p) => service.sessionInfo(p.sessionId),
     bindSession: (p) => service.bindSession(p.sessionId, p.datasourceId ?? null),
     listDashboard: (p) => service.listDashboard(p?.dashboardId),
-    pinWidget: (p) => service.pinWidget(p),
+    pinWidget: (p) => service.pinWidget({ ...p, queryScope: service.replayScope(p) }),
     unpinWidget: (p) => service.unpinWidget(p.id),
     runWidget: (p) => service.runWidget(p.id, p.filters, { useCache: p.fresh !== true }),
     filterCandidates: (p) => service.filterCandidates(p?.dashboardId),
@@ -504,8 +599,8 @@ function registerRpc(ctx, service) {
     },
     clearHistory: () => service.clearHistory(),
     deleteHistory: (p) => service.deleteHistory(p ?? {}),
-    explain: (p) => service.explain({ sql: p.sql, datasourceId: p.datasourceId }),
-    getKnowledge: (p) => service.getKnowledge(p.datasourceId),
+    explain: (p) => service.explain({ sql: p.sql, datasourceId: p.datasourceId, sessionId: p.sessionId, queryScope: p.queryScope ?? p.slsScope }),
+    getKnowledge: (p) => service.getKnowledge(p.datasourceId, p.queryScope ?? p.slsScope),
     saveKnowledgeItem: (p) => service.saveKnowledgeItem(p),
     deleteKnowledgeItem: (p) => service.deleteKnowledgeItem(p),
     draftNotes: (p) => service.draftNotes(p.datasourceId),
@@ -629,7 +724,7 @@ export async function apply(ctx, config) {
   service.scheduleAlerts()
   registerAnalysisTools(ctx, service)
   // Feature modules register their own agent tools: tools(ctx, service, helpers).
-  for (const f of FEATURES) f.tools?.(ctx, service, { displayMeta, textBlock, DATASOURCE_PARAM })
+  for (const f of FEATURES) f.tools?.(ctx, service, { displayMeta, textBlock, DATASOURCE_PARAM, SLS_PARAMS, slsOverride, SCOPE_PARAMS, scopeOverride })
   for (const f of FEATURES) f.start?.(ctx, service)
 }
 
@@ -649,6 +744,7 @@ function registerAnalysisTools(ctx, service) {
       type: 'object',
       properties: {
         metric: { type: 'string', description: 'Metric name (or synonym) from the metric library.' },
+        ...SCOPE_PARAMS,
         grain: { type: 'string', enum: ['hour', 'day', 'week', 'month', 'year'], description: 'Time bucket; omit for a single total.' },
         dimensions: { type: 'array', items: { type: 'string' }, description: 'Columns to split by (must be allowed by the metric).' },
         range: { type: 'string', enum: ['today', 'yesterday', 'last7d', 'last30d', 'last90d', 'thisMonth', 'lastMonth', 'thisYear'], description: 'Relative time range on the metric time column.' },
@@ -667,7 +763,7 @@ function registerAnalysisTools(ctx, service) {
     isConcurrencySafe: () => true,
     presentCall: (args) => ({ card: 'generic', title: `指标：${args?.metric ?? ''}`, kind: 'read' }),
     execute: fail(async (args, exec) => {
-      const r = await service.queryMetric({ ...args, datasourceId: args.datasource, sessionId: exec.agent?.id, source: 'agent' })
+      const r = await service.queryMetric({ ...args, datasourceId: args.datasource, queryScope: scopeOverride(args), sessionId: exec.agent?.id, source: 'agent' })
       return { model: { ...service.modelView(r), metric: r.metric, sql: r.sql }, display: displayMeta(r) }
     }),
   })

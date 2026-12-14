@@ -14,9 +14,18 @@
           h('button', { type: 'button', className: 'n2s-btn primary', disabled: busy, onClick: () => runBusy(() => onSave(form)) }, busy ? h('span', { className: 'n2s-spin' }) : null, t('ds.save'))))
     }
 
-    function KnowledgeTab({ t, ds }) {
-      const kb = useAsync(() => (ds ? call('getKnowledge', { datasourceId: ds.id }) : null), [ds?.id])
-      const schema = useAsync(() => (ds?.schemaAnalyzedAt ? call('analyzeSchema', { id: ds.id }) : null), [ds?.id, ds?.schemaAnalyzedAt], [ds?.id])
+    function KnowledgeTab({ t, ds, initialScope, rememberScope }) {
+      const [selection, setSelection] = useState(initialScope)
+      const scope = scopeDefaults(ds, selection)
+      const update = next => { rememberScope(next); setSelection(next) }
+      return h(React.Fragment, null,
+        h('div', { className: 'n2s-toolbar' }, h(QueryScopePicker, { t, ds, scope, onApply: update, onClear: selection ? () => update(null) : undefined })),
+        scopeReady(ds, scope) ? h(KnowledgeContent, { key: JSON.stringify(scope), ds, t, scope, dynamic: !!selection }) : h('div', { className: 'n2s-empty' }, t('scope.choose')))
+    }
+
+    function KnowledgeContent({ t, ds, scope, dynamic }) {
+      const kb = useAsync(() => (ds ? call('getKnowledge', { datasourceId: ds.id, ...scopeFields(scope) }) : null), [ds?.id])
+      const schema = useAsync(() => (ds?.schemaAnalyzedAt || dynamic ? call('analyzeSchema', { id: ds.id, ...scopeFields(scope) }) : null), [ds?.id, ds?.schemaAnalyzedAt], [ds?.id])
       const [section, setSection] = useState('glossary')
       const [editing, setEditing] = useState(null)
       const [error, setError] = useState(null)
@@ -28,7 +37,7 @@
       const k = kb.value ?? { glossary: [], metrics: [], notes: {}, examples: [] }
       const save = async (kind, item) => {
         setError(null)
-        try { await call('saveKnowledgeItem', { datasourceId: ds.id, kind, item }); setEditing(null); kb.reload() } catch (e) { setError(e.message) }
+        try { await call('saveKnowledgeItem', { datasourceId: ds.id, kind, item, ...scopeFields(scope) }); setEditing(null); kb.reload() } catch (e) { setError(e.message) }
       }
       const remove = async (kind, id) => {
         if (!await confirmDialog({ title: t('kb.deleteConfirm'), danger: true })) return

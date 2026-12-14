@@ -3,7 +3,7 @@
  * Mixed into the service prototype by index.js; `this` is the service.
  */
 import { DIALECTS, createDriver, describeError } from '../drivers.js'
-import { filterSchema, normalizePolicy, policyActive } from '../policy.js'
+import { normalizePolicy, policyActive, tableAllowed } from '../policy.js'
 import { sanitizeTableName } from '../sqlite-driver.js'
 import { listSlsResources, slsEndpoint, slsResource } from '../sls-driver.js'
 import { join } from 'node:path'
@@ -111,6 +111,8 @@ export const methods = {
     return {
       ...pick(ds, ['id', 'name', 'type', 'host', 'port', 'database', 'user', 'charset', 'timezone', 'ssl', 'schemas', 'description', 'createdAt', 'updatedAt', 'serverVersion', 'lastTestAt', 'lastTestOk', 'readOnlyGrant', 'privacy']),
       policy: ds.policy ?? normalizePolicy(null),
+      scopeGrants: ds.scopeGrants ?? [],
+      ...this.scopeFields(ds),
       type: ds.type ?? 'mysql',
       hasPassword: Boolean(ds.hasPassword),
       hasApiKey: Boolean(ds.hasApiKey),
@@ -208,8 +210,10 @@ export const methods = {
     }
     if (out.type === 'sls') {
       out.host = slsEndpoint(out.host)
-      out.database = slsResource(out.database, 'Project')
-      out.logstore = slsResource(String(input.logstore ?? out.logstore ?? '').trim(), 'Logstore')
+      out.database = out.database ? slsResource(out.database, 'Project') : ''
+      const logstore = String(input.logstore ?? (existing?.database === out.database ? existing?.logstore : '') ?? '').trim()
+      if (logstore && !out.database) throw new UserError('nl2sql/invalid', '设置默认 Logstore 前请先填写 Project')
+      out.logstore = logstore ? slsResource(logstore, 'Logstore') : ''
       out.lookbackMinutes = clampInt(input.lookbackMinutes ?? out.lookbackMinutes ?? 60, 1, 43200, 'lookbackMinutes')
       out.ssl = true
       out.port = 443
@@ -229,9 +233,14 @@ export const methods = {
     out.port ??= DIALECTS[out.type].defaultPort
     if (out.type === 'mysql') out.charset ??= 'utf8mb4'
     out.timezone ??= 'local'
-    const required = out.type === 'elasticsearch' ? ['name', 'host'] : ['sqlite', 'sls'].includes(out.type) ? ['name'] : ['name', 'host', 'database', 'user']
+    const required = out.type === 'elasticsearch' ? ['name', 'host'] : ['sqlite', 'sls'].includes(out.type) ? ['name'] : ['name', 'host', 'user']
     for (const k of required) if (!out[k]) throw new UserError('nl2sql/invalid', `缺少字段：${k}`)
     if (out.type === 'elasticsearch') out.database ||= '*'
+    out.database ??= ''
+    if (!existing || existing.type !== out.type || !out.scopeBoundary) {
+      out.scopeBoundary = { database: out.database, schemas: out.schemas || '', ...(out.type === 'sls' ? { logstore: out.logstore } : {}) }
+      out.scopeGrants = []
+    }
     if (checkName && this.state.datasources.some(d => d.name === out.name && d.id !== out.id)) throw new UserError('nl2sql/duplicate', `数据源名称已存在：${out.name}`)
     out.updatedAt = Date.now()
     return out
@@ -276,14 +285,14 @@ export const methods = {
     else this.state.datasources.push(ds)
     if (!this.state.current) this.state.current = ds.id
     await this.closeDriver(ds.id)
-    this.schemas.delete(ds.id)
-    if (ds.type === 'sls' && existing && (existing.host !== ds.host || existing.database !== ds.database || existing.logstore !== ds.logstore)) {
-      delete ds.schemaAnalyzedAt
-    }
+    this.clearQueryCaches(ds.id, existing?.host !== ds.host || existing?.user !== ds.user || existing?.type !== ds.type || existing?.port !== ds.port || Object.keys(patch).length > 0)
     // A successful check belongs to a specific connection, including its credentials.
     const connectionFields = ['type', 'host', 'port', 'database', 'logstore', 'user', 'ssl', 'schemas', 'charset', 'timezone', 'ssh']
     if (existing && (Object.keys(patch).length || connectionFields.some(k => JSON.stringify(ds[k]) !== JSON.stringify(existing[k])))) {
       for (const k of ['lastTestOk', 'lastTestAt', 'serverVersion', 'readOnlyGrant']) delete ds[k]
+      delete ds.schemaAnalyzedAt
+      const { rm } = await import('node:fs/promises')
+      await rm(join(this.dir, `schema-${ds.id}.json`), { force: true })
     }
     await this.save()
     return this.publicDatasource(ds)
@@ -292,6 +301,7 @@ export const methods = {
   async deleteDatasource(id) {
     const ds = this.requireDatasource(id)
     await this.closeDriver(ds.id)
+    this.clearQueryCaches(ds.id, true)
     this.state.datasources = this.state.datasources.filter(d => d.id !== ds.id)
     if (this.state.current === ds.id) this.state.current = this.state.datasources[0]?.id ?? null
     for (const [sid, dsId] of Object.entries(this.state.sessions)) if (dsId === ds.id) delete this.state.sessions[sid]
@@ -312,9 +322,13 @@ export const methods = {
     return { deleted: ds.id }
   },
 
-  async savePolicy({ id, policy }) {
+  async savePolicy({ id, policy, scopeGrants }) {
     const ds = this.requireDatasource(id)
     const next = normalizePolicy(policy)
+    if (scopeGrants !== undefined) {
+      if (!Array.isArray(scopeGrants) || scopeGrants.length > 2000 || scopeGrants.some(g => typeof g !== 'string' || !g.trim() || g.length > 255 || /[\x00-\x1f*?,]/.test(g))) throw new UserError('nl2sql/invalid', '请为额外范围逐项填写准确的资源名称')
+      ds.scopeGrants = [...new Set(scopeGrants.map(g => g.trim()))]
+    }
     ds.policy = policyActive(next) ? next : undefined
     ds.updatedAt = Date.now()
     this.audit({ ds, source: 'ui', sql: `-- access policy updated: ${next.mode}, ${next.tables.length} table patterns, ${next.hiddenColumns.length} hidden, ${next.maskedColumns.length} masked`, title: '访问控制变更', status: 'ok' })
@@ -333,20 +347,20 @@ export const methods = {
 
   datasourceForSession(sessionId, explicit) {
     const actor = this.actorFor(sessionId)
-    if (explicit) { const ds = this.requireDatasource(explicit); this.assertAccess(actor, ds); return ds }
+    if (explicit) { const ds = this.requireDatasource(explicit); this.assertAccess(actor, ds); return this.sessionDatasource(ds, sessionId) }
     const bound = sessionId ? this.findDatasource(this.state.sessions[sessionId]) : undefined
-    if (bound) { this.assertAccess(actor, bound); return bound }
+    if (bound) { this.assertAccess(actor, bound); return this.sessionDatasource(bound, sessionId) }
     if (actor && actor.kind !== 'owner') {
       // Scoped actors never fall back to the page's current data source.
       const first = Array.isArray(actor.datasourceIds) ? this.findDatasource(actor.datasourceIds[0]) : this.findDatasource(actor.defaultDatasourceId)
       if (!first) throw new UserError('nl2sql/no-datasource', '当前成员没有可访问的数据源')
-      return first
+      return this.sessionDatasource(first, sessionId)
     }
     const current = this.findDatasource(this.state.current) ?? (this.state.datasources.length === 1 ? this.state.datasources[0] : undefined)
     if (!current) throw new UserError('nl2sql/no-datasource', this.state.datasources.length === 0
       ? '尚未配置任何数据源。请用户在左侧栏「数据问答」页面新建数据源（MySQL / PostgreSQL / Elasticsearch / 阿里云 SLS）。'
       : `当前会话未选择数据源。可用数据源：${this.state.datasources.map(d => d.name).join('、')}。调用 nl2sql_datasource action=use 选择一个。`)
-    return current
+    return this.sessionDatasource(current, sessionId)
   },
 
   /**
@@ -354,8 +368,8 @@ export const methods = {
    * access policy — the same view nl2sql_schema gives the model. Undefined when not analyzed.
    */
   async cachedVisibleSchema(ds) {
-    const schema = this.schemas.get(ds.id) ?? await this.readSchemaFile(ds.id)
-    return schema ? filterSchema(schema, this.policyFor(ds)) : undefined
+    const schema = this.schemas.get(this.schemaKey(ds)) ?? await this.readSchemaFile(ds.id, ds)
+    return schema ? this.filterScopedSchema(ds, schema) : undefined
   },
 
   /**
@@ -366,8 +380,11 @@ export const methods = {
     if (!sessionId) throw new UserError('nl2sql/invalid', '缺少会话')
     if (datasourceId === null) {
       delete this.state.sessions[sessionId]
+      delete this.state.slsScopes?.[sessionId]
+      delete this.state.queryScopes?.[sessionId]
     } else {
       const ds = this.requireDatasource(datasourceId)
+      this.assertAccess(this.actorFor(sessionId), ds)
       this.state.sessions[sessionId] = ds.id
       if (setCurrent) this.state.current = ds.id
     }
@@ -389,6 +406,7 @@ export const methods = {
       preset,
       boundDatasourceId: boundId,
       datasourceId: effective?.id ?? null,
+      ...(effective ? this.scopeFields(this.sessionDatasource(effective, sessionId)) : {}),
       datasources: this.state.datasources.map(d => ({ id: d.id, name: d.name, database: d.database, type: d.type ?? 'mysql' })),
     }
   },
@@ -396,38 +414,56 @@ export const methods = {
   // -------------------------------------------------------------- drivers
 
   driver(ds) {
-    let pending = this.drivers.get(ds.id)
+    const scope = ds.type === 'sls' ? this.resolveSlsScope(ds) : undefined
+    const key = this.driverKey(ds)
+    let pending = this.drivers.get(key)
     if (!pending) {
       // Store the promise before awaiting so concurrent callers share one driver.
       pending = this.driverConfig(ds).then(conf => createDriver(conf))
-      this.drivers.set(ds.id, pending)
-      pending.catch(() => { if (this.drivers.get(ds.id) === pending) this.drivers.delete(ds.id) })
+      this.drivers.set(key, pending)
+      pending.catch(() => { if (this.drivers.get(key) === pending) this.drivers.delete(key) })
     }
     return pending.then(async (d) => {
       // A dropped SSH tunnel makes every later query fail; rebuild once.
-      if (d.tunnel?.broken && this.drivers.get(ds.id) === pending) {
-        this.drivers.delete(ds.id)
+      if (d.tunnel?.broken && this.drivers.get(key) === pending) {
+        this.drivers.delete(key)
         d.close().catch(() => {})
         return this.driver(ds)
       }
-      return d
+      return scope ? d.forScope(scope) : d
     })
   },
 
   async closeDriver(id) {
-    const pending = this.drivers.get(id)
-    this.drivers.delete(id)
-    if (pending) await pending.then(d => d.close()).catch(() => {})
+    const closing = []
+    for (const [key, pending] of this.drivers) {
+      if (key !== id && !key.startsWith(`${id}-scope-`)) continue
+      this.drivers.delete(key)
+      closing.push(pending.then(d => d.close()).catch(() => {}))
+    }
+    await Promise.all(closing)
   },
 
   /** Run a driver operation and convert database failures into user errors. */
   async withDriver(ds, fn) {
+    const key = this.driverKey(ds)
+    this.driverUsers ??= new Map()
+    this.driverUsers.set(key, (this.driverUsers.get(key) ?? 0) + 1)
     try {
       return await fn(await this.driver(ds))
     } catch (error) {
       if (error instanceof UserError) throw error
       const e = describeError(error)
       throw new UserError(e.code, e.message)
+    } finally {
+      const active = this.driverUsers.get(key) - 1
+      if (active) this.driverUsers.set(key, active)
+      else this.driverUsers.delete(key)
+      if (key !== ds.id) {
+        const scoped = [...this.drivers.keys()].filter(k => k.startsWith(`${ds.id}-scope-`))
+        const idle = scoped.find(k => k !== key && !this.driverUsers.has(k))
+        if (scoped.length > 8 && idle) await this.closeDriver(idle)
+      }
     }
   },
 
@@ -435,7 +471,11 @@ export const methods = {
     const ds = input.id ? this.requireDatasource(input.id) : undefined
     if (ds && ds.type !== 'sls') throw new UserError('nl2sql/invalid', '请选择 SLS 数据源')
     const keys = { ...(ds ? await this.readSecrets(ds.id) : {}), ...this.secretPatch(input, 'sls') }
-    return listSlsResources({ ...keys, host: input.host, database: input.database?.trim() })
+    const database = input.database?.trim()
+    const names = await listSlsResources({ ...keys, host: input.host ?? ds?.host, database })
+    if (!database || !ds) return names
+    const policy = this.slsPolicy({ ...ds, database })
+    return names.filter(name => tableAllowed(policy, name))
   },
 
   async testConnection(input) {
@@ -455,8 +495,19 @@ export const methods = {
     const started = Date.now()
     let driver
     try {
-      driver = await createDriver(await this.driverConfig(ds, secrets))
-      const info = await driver.test()
+      const config = await this.driverConfig(ds, secrets)
+      if (ds.type === 'postgres' && !config.database) config.database = 'postgres'
+      let info
+      if (ds.type === 'sls' && !ds.logstore) {
+        await listSlsResources(config, { firstPage: true })
+        info = { version: 'SLS', database: ds.database, tableCount: 0, warnings: ['地域连接验证成功。查询前请选择 Project 和 Logstore。'] }
+      } else {
+        driver = await createDriver(config)
+        if (['mysql', 'postgres'].includes(ds.type) && !ds.database) {
+          await driver.listResources('databases')
+          info = { version: DIALECTS[ds.type].label, tableCount: 0, warnings: ['连接成功，查询前请选择数据库。'] }
+        } else info = await driver.test()
+      }
       const result = { ok: true, latencyMs: Date.now() - started, ...info, viaSsh: Boolean(ds.ssh?.enabled) }
       if (!temporary && this.findDatasource(ds.id) === ds) {
         Object.assign(ds, { serverVersion: info.version, lastTestAt: Date.now(), lastTestOk: true, readOnlyGrant: info.readOnlyGrant })

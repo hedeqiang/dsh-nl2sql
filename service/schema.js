@@ -7,6 +7,7 @@ import { annotateSchema, columnMasked, filterSchema, normalizePolicy, policyActi
 import { admitSql } from '../sql-guard.js'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { DIALECT_HINTS, SENSITIVE_RULES_VERSION, UserError, classifyColumn, classifyTable, inferRelations, maskValue, newId, requireText, singular, upsert } from './shared.js'
 
 /** Glossary terms / metrics inlined in the schema overview before it switches to the ones relevant to the question. */
@@ -16,6 +17,16 @@ export const KNOWLEDGE_INLINE = 30
  * above 16384 characters to head + tail, which would silently drop columns in the middle.
  */
 export const SCHEMA_DETAIL_MAX = 12000
+// Only the configured default is persisted. Bound each connection's dynamic
+// schemas independently so browsing another database never evicts the default.
+const SCHEMAS_PER_SOURCE = 100
+
+function schemaIdentity(ds) {
+  // schemaKey is the connection id for its default, even after defaults change.
+  // Validate the persisted default against its original endpoint and namespace.
+  const parts = [ds.type ?? 'mysql', ds.host, ds.port, ds.user, ds.database, ds.schemas, ds.logstore, ds.file]
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
 
 /** Character bigrams (whitespace removed, works for Chinese) plus ASCII words of 3+ characters. */
 export function textGrams(text) {
@@ -46,22 +57,33 @@ export function reclassifySensitive(schema) {
 export const methods = {
   // --------------------------------------------------------------- schema
 
+  missingDefaultScope(ds) {
+    return ds.type === 'sls' ? !ds.database || !ds.logstore : ['mysql', 'postgres'].includes(ds.type ?? 'mysql') && !ds.database
+  },
+
   /**
    * Analyze the schema. `tables` (names) re-analyzes only those tables: their columns, indexes,
    * row estimates and value samples are refreshed; every other table keeps its previous
    * analysis (and samples). Tables that no longer exist are dropped; new tables can be named.
    * Relations and table roles are recomputed over the merged schema. Needs a previous analysis.
    */
-  async analyzeSchema(id, { refresh = false, tables: only } = {}) {
-    const ds = this.requireDatasource(id)
+  async analyzeSchema(id, { refresh = false, tables: only, queryScope, slsScope, sessionId, actor } = {}) {
+    const base = this.requireDatasource(id)
+    const ds = this.scopedDatasource(base, queryScope ?? slsScope, sessionId, actor)
+    const key = this.schemaKey(ds)
+    const transient = key !== base.id
+    const checkConnection = () => {
+      if (this.findDatasource(ds.id) !== base) throw new UserError('nl2sql/scope', '连接已更改，请重新读取表结构。')
+    }
     const partial = Array.isArray(only) && only.length > 0
-    const previousForPartial = partial ? (this.schemas.get(ds.id) ?? await this.readSchemaFile(ds.id)) : null
+    const previousForPartial = partial ? (this.schemas.get(key) ?? await this.readSchemaFile(ds.id, ds)) : null
     if (partial && !previousForPartial) throw new UserError('nl2sql/invalid', '还没有分析过表结构，请先完整分析一次。')
     if (!refresh && !partial) {
-      const cached = this.schemas.get(ds.id) ?? await this.readSchemaFile(ds.id)
+      const cached = this.schemas.get(key) ?? await this.readSchemaFile(ds.id, ds)
       if (cached) {
-        this.schemas.set(ds.id, cached)
-        return cached
+        checkConnection()
+        this.schemas.set(key, cached)
+        return { ...cached, ...this.scopeFields(ds) }
       }
     }
     const settings = this.settingsFor(ds)
@@ -105,29 +127,33 @@ export const methods = {
 
     // Enum value sampling, bounded and opt-out through settings.
     // Index discovery must never trigger dozens of log scans.
-    if (settings.sampleMode !== 'off' && ds.type !== 'sls') {
+    if (settings.sampleMode !== 'off' && ds.type !== 'sls' && !(ds.type === 'elasticsearch' && ds.queryScope?.timeField)) {
       const jobs = []
       for (const t of tables) {
         if (partial && !pick.has(t.name)) continue
-        if (t.type === 'VIEW' || (t.rows ?? 0) > 2_000_000) continue
+        if (t.type === 'VIEW' || Array.isArray(t.indices) || (t.rows ?? 0) > 2_000_000) continue
         for (const c of t.columns) {
           const cheapText = ds.type === 'sqlite' && c.roles.includes('text') && (t.rows ?? 0) <= 200000
           if ((!c.roles.includes('enum') && !cheapText) || c.roles.includes('sensitive')) continue
           jobs.push({ t, c })
         }
       }
-      const driver = await this.driver(ds)
-      for (const { t, c } of jobs.slice(0, 80)) {
-        try {
-          const rows = await driver.sampleColumn(t.name, c.name)
-          c.distinct = rows.length > 12 ? '>12' : rows.length
-          c.values = rows.slice(0, 12)
-        } catch {}
-      }
+      if (jobs.length) await this.withDriver(ds, async driver => {
+        for (const { t, c } of jobs.slice(0, 80)) {
+          checkConnection()
+          try {
+            const rows = await driver.sampleColumn(t.name, c.name)
+            c.distinct = rows.length > 12 ? '>12' : rows.length
+            c.values = rows.slice(0, 12)
+          } catch {}
+        }
+      })
     }
     const schema = {
       ...(partial ? { partialAt: Date.now(), partialTables: [...pick].slice(0, 50), fullAnalyzedAt: previousForPartial.fullAnalyzedAt ?? previousForPartial.analyzedAt } : { fullAnalyzedAt: Date.now() }),
       datasourceId: ds.id,
+      ...this.scopeFields(ds),
+      schemaIdentity: schemaIdentity(ds),
       dialect: ds.type ?? 'mysql',
       database: ds.database,
       ...(ds.type === 'sls' ? { endpoint: ds.host } : {}),
@@ -136,43 +162,69 @@ export const methods = {
       tables,
       relations,
     }
-    const previous = this.schemas.get(ds.id) ?? await this.readSchemaFile(ds.id)
+    schema.sensitiveRules = SENSITIVE_RULES_VERSION
+    if (transient) {
+      checkConnection()
+      this.schemas.set(key, schema)
+      const scoped = [...this.schemas.keys()].filter(k => k.startsWith(`${base.id}-sls-`) || k.startsWith(`${base.id}-scope-`))
+      if (scoped.length > SCHEMAS_PER_SOURCE) this.schemas.delete(scoped[0])
+      return schema
+    }
+    const previous = this.schemas.get(key) ?? await this.readSchemaFile(ds.id, ds)
+    checkConnection()
     if (previous && settings.schemaWatch !== false) {
       try { this.recordSchemaChange(ds, previous, schema) } catch (error) { console.warn('nl2sql: schema diff failed: %s', error.message) }
     }
-    schema.sensitiveRules = SENSITIVE_RULES_VERSION
-    this.schemas.set(ds.id, schema)
-    ds.schemaAnalyzedAt = schema.analyzedAt
-    if (raw.version && !ds.serverVersion) ds.serverVersion = raw.version
+    this.schemas.set(key, schema)
+    base.schemaAnalyzedAt = schema.analyzedAt
+    if (raw.version && !base.serverVersion) base.serverVersion = raw.version
     await writeFile(join(this.dir, `schema-${ds.id}.json`), JSON.stringify(schema), { mode: 0o600 })
     await this.save()
     return schema
   },
 
-  async readSchemaFile(id) {
+  async readSchemaFile(id, ds = this.findDatasource(id)) {
     try {
+      if (!ds || ds.id !== id || this.missingDefaultScope(ds) || this.schemaKey(ds) !== id) return undefined
       const schema = JSON.parse(await readFile(join(this.dir, `schema-${id}.json`), 'utf8'))
-      const ds = this.findDatasource(id)
-      if (ds?.type === 'sls' && (schema.endpoint !== ds.host || schema.database !== ds.database || schema.tables[0]?.name !== ds.logstore)) return undefined
-      return reclassifySensitive(schema)
+      if (schema.datasourceId !== id || schema.database !== ds.database || (schema.dialect ?? 'mysql') !== (ds.type ?? 'mysql')) return undefined
+      if (schema.schemaIdentity && schema.schemaIdentity !== schemaIdentity(ds)) return undefined
+      if (!schema.schemaIdentity && ds.type === 'postgres' && ds.schemas) return undefined
+      if (ds.type === 'sls' && (schema.endpoint !== ds.host || schema.tables[0]?.name !== ds.logstore)) return undefined
+      return { ...reclassifySensitive(schema), ...this.scopeFields(ds) }
     } catch {
       return undefined
     }
   },
 
   policyFor(ds) {
+    if (ds?.type === 'sls') return this.slsPolicy(ds)
     return normalizePolicy(ds?.policy ?? null)
   },
 
   /** Schema restricted to what the access policy exposes (model, tools, knowledge drafts). */
+  filterScopedSchema(ds, schema) {
+    const policy = this.policyFor(ds)
+    if (ds.type === 'elasticsearch' && policyActive(policy)) {
+      schema = { ...schema, tables: schema.tables.filter(t => !Array.isArray(t.indices)) }
+    }
+    return filterSchema({ ...schema, ...this.scopeFields(ds) }, policy)
+  },
+
   async visibleSchema(ds, opts) {
-    return filterSchema(await this.analyzeSchema(ds.id, opts), this.policyFor(ds))
+    if (opts?.queryScope || opts?.slsScope || opts?.sessionId) ds = this.scopedDatasource(ds, opts.queryScope ?? opts.slsScope, opts.sessionId, opts.actor)
+    return this.filterScopedSchema(ds, await this.analyzeSchema(ds.id, { ...opts, ...this.scopeFields(ds) }))
   },
 
   /** Full schema annotated with policy flags (page only). */
   async annotatedSchema(id, opts) {
-    const ds = this.requireDatasource(id)
-    return annotateSchema(await this.analyzeSchema(ds.id, opts), this.policyFor(ds))
+    const ds = this.scopedDatasource(this.requireDatasource(id), opts?.queryScope ?? opts?.slsScope, opts?.sessionId, opts?.actor)
+    const policy = this.policyFor(ds)
+    const schema = annotateSchema(await this.analyzeSchema(ds.id, { ...opts, ...this.scopeFields(ds) }), policy)
+    if (ds.type === 'elasticsearch' && policyActive(policy)) {
+      for (const t of schema.tables) if (Array.isArray(t.indices)) t.blocked = true
+    }
+    return schema
   },
 
   /**
@@ -200,7 +252,7 @@ export const methods = {
       const short = t.name.split('.').pop().toLowerCase()
       return new RegExp(`(^|[^\\w])${short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w]|$)`).test(String(text ?? '').toLowerCase())
     }
-    const found = question ? this.searchKnowledge(ds.id, question, 20) : { examples: [], glossary: [], metrics: [] }
+    const found = question ? this.searchKnowledge(ds.id, question, 20, ds) : { examples: [], glossary: [], metrics: [] }
     const prior = { fact: 0.15, dimension: 0.08, view: 0.04, other: 0, log: -0.05, config: -0.05 }
     return schema.tables.map(t => {
       const label = `${t.name.replace(/[_.]+/g, ' ')} ${t.comment ?? ''} ${k.notes[t.name] ?? ''}`
@@ -253,10 +305,10 @@ export const methods = {
         lines.push('relations (from -> to, kind, confidence):')
         for (const r of rels) lines.push(`${r.from.table}.${r.from.column} -> ${r.to.table}.${r.to.column} (${r.kind}, ${r.confidence})`)
       }
-      const k = this.knowledgeFor(ds.id)
+      const k = this.knowledgeFor(ds.id, ds)
       if (ds.description) lines.push(`business context: ${ds.description}`)
       // A large knowledge base is not inlined whole: the entries most relevant to the question, then the rest by name.
-      const found = question && (k.glossary.length > KNOWLEDGE_INLINE || k.metrics.length > KNOWLEDGE_INLINE) ? this.searchKnowledge(ds.id, question, KNOWLEDGE_INLINE) : null
+      const found = question && (k.glossary.length > KNOWLEDGE_INLINE || k.metrics.length > KNOWLEDGE_INLINE) ? this.searchKnowledge(ds.id, question, KNOWLEDGE_INLINE, ds) : null
       const pickInline = (list, relevant) => {
         if (list.length <= KNOWLEDGE_INLINE) return { inline: list, rest: [] }
         const ids = new Set((relevant ?? []).map(x => x.id))
@@ -320,7 +372,7 @@ export const methods = {
     const settings = this.settingsFor(ds)
     if (actor && actor.kind !== 'owner' && (this.rowRulesFor(actor, ds).length || actor.role === 'viewer')) throw new UserError('nl2sql/row-policy', '当前成员不能查看原始样例数据行')
     if (settings.sampleMode !== 'all') throw new UserError('nl2sql/privacy', '当前隐私设置不允许把样例数据行发送给模型（需将“表结构抽样”设为“全部抽样”）。')
-    const schema = await this.visibleSchema(ds)
+    const schema = await this.visibleSchema(ds, { actor })
     const t = schema.tables.find(x => x.name.toLowerCase() === table.toLowerCase())
     if (!t) throw new UserError('nl2sql/unknown-table', `表不存在或无权访问：${table}`)
     const res = await this.withDriver(ds, d => d.query(d.previewSql(t.name, Math.min(Math.max(limit, 1), 20)), { timeoutMs: settings.timeoutMs, maxRows: 20 }))
@@ -371,19 +423,19 @@ export const methods = {
       for (const c of removedCols) if (new RegExp(`(^|[^\\w])${c.column.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w]|$)`).test(low) && low.includes(c.table.split('.').pop().toLowerCase())) out.push(`${c.table}.${c.column}`)
       return out
     }
-    for (const d of this.state.dashboards) for (const w of d.widgets) if (w.datasourceId === ds.id) { const t = touches(w.sql); if (t.length) hits.push({ kind: 'widget', id: w.id, name: `${d.name} / ${w.title}`, refs: t }) }
-    const k = this.knowledgeFor(ds.id)
+    for (const d of this.state.dashboards) for (const w of d.widgets) if (w.datasourceId === ds.id && this.matchesScope(ds, w)) { const t = touches(w.sql); if (t.length) hits.push({ kind: 'widget', id: w.id, name: `${d.name} / ${w.title}`, refs: t }) }
+    const k = this.knowledgeFor(ds.id, ds)
     for (const e of k.examples) { const t = touches(e.sql); if (t.length) hits.push({ kind: 'example', id: e.id, name: e.question, refs: t }) }
     for (const m of k.metrics) { const t = touches(`${m.expression} ${m.table} ${m.filter} ${m.timeColumn}`); if (t.length) hits.push({ kind: 'metric', id: m.id, name: m.name, refs: t }) }
     for (const key of Object.keys(k.notes)) { const [tb, col] = key.split('.'); if (removedTables.has(tb.toLowerCase()) || removedCols.some(c => c.table === tb && c.column === col)) hits.push({ kind: 'note', id: key, name: key, refs: [key] }) }
-    for (const a of this.state.alerts ?? []) if (a.datasourceId === ds.id) { const t = touches(a.sql); if (t.length) hits.push({ kind: 'alert', id: a.id, name: a.name, refs: t }) }
+    for (const a of this.state.alerts ?? []) if (a.datasourceId === ds.id && this.matchesScope(ds, a)) { const t = touches(a.sql); if (t.length) hits.push({ kind: 'alert', id: a.id, name: a.name, refs: t }) }
     return hits
   },
 
   recordSchemaChange(ds, before, after) {
     const changes = this.diffSchemas(before, after)
     if (!changes.length) return undefined
-    const entry = { id: newId('sc'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, changes: changes.slice(0, 500), impacts: this.schemaImpacts(ds, changes), status: 'open' }
+    const entry = { id: newId('sc'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, ...this.scopeFields(ds), changes: changes.slice(0, 500), impacts: this.schemaImpacts(ds, changes), status: 'open' }
     this.records.put('schemaChange', entry)
     try { this.store?.putSnapshot({ id: newId('ss'), kind: 'schema', ref: ds.id, createdAt: before.analyzedAt ?? Date.now(), body: { analyzedAt: before.analyzedAt, tables: before.tables.map(t => ({ name: t.name, columns: t.columns.map(c => ({ name: c.name, columnType: c.columnType })) })) } }) } catch {}
     this.onSchemaChange?.(entry)
@@ -395,8 +447,10 @@ export const methods = {
     return entry
   },
 
-  listSchemaChanges({ datasourceId, status } = {}) {
-    return this.records.list('schemaChange', { ref: datasourceId, status, limit: 200 })
+  listSchemaChanges({ datasourceId, status, queryScope, slsScope } = {}) {
+    const target = queryScope ?? slsScope
+    const ds = target ? this.scopedDatasource(this.requireDatasource(datasourceId), target) : null
+    return this.records.list('schemaChange', { ref: datasourceId, status, limit: 200, filter: ds ? r => this.matchesScope(ds, r) : undefined })
   },
 
   async ackSchemaChange({ id, status = 'acked' }) {
@@ -413,6 +467,7 @@ export const methods = {
   async checkAllSchemas() {
     const out = []
     for (const ds of this.state.datasources) {
+      if (this.missingDefaultScope(ds)) continue
       const before = this.records.count('schemaChange', { ref: ds.id })
       try {
         await this.analyzeSchema(ds.id, { refresh: true })
@@ -469,16 +524,20 @@ export const methods = {
       }
       for (const m of block.metrics ?? []) {
         if (!m?.name || !m?.expression) { count.invalid++; continue }
-        const prev = k.metrics.find(x => x.name === m.name)
-        k.metrics = upsert(k.metrics, { id: prev?.id ?? newId('m'), name: String(m.name).slice(0, 60), expression: String(m.expression).slice(0, 500), table: String(m.table ?? '').slice(0, 64), filter: String(m.filter ?? '').slice(0, 500), timeColumn: String(m.timeColumn ?? '').slice(0, 64), unit: String(m.unit ?? '').slice(0, 20), description: String(m.description ?? '').slice(0, 500), dimensions: Array.isArray(m.dimensions) ? m.dimensions.map(String).slice(0, 20) : [] })
+        let target
+        try { target = this.scopedDatasource(ds, m.queryScope ?? m.slsScope) } catch { count.invalid++; continue }
+        const prev = k.metrics.find(x => x.name === m.name && this.matchesScope(target, x))
+        k.metrics = upsert(k.metrics, { id: prev?.id ?? newId('m'), name: String(m.name).slice(0, 60), expression: String(m.expression).slice(0, 500), table: String(m.table ?? '').slice(0, 64), filter: String(m.filter ?? '').slice(0, 500), timeColumn: String(m.timeColumn ?? '').slice(0, 64), unit: String(m.unit ?? '').slice(0, 20), description: String(m.description ?? '').slice(0, 500), dimensions: Array.isArray(m.dimensions) ? m.dimensions.map(String).slice(0, 20) : [], ...this.scopeFields(target) })
         count.metrics++
       }
       for (const [key, text] of Object.entries(block.notes ?? {})) { if (typeof text === 'string' && text.trim()) { k.notes[String(key).slice(0, 200)] = text.slice(0, 1000); count.notes++ } }
       for (const e of block.examples ?? []) {
         try { admitSql(e?.sql ?? '', { dialect: ds.type ?? 'mysql' }) } catch { count.invalid++; continue }
         if (!e?.question) { count.invalid++; continue }
-        const prev = k.examples.find(x => x.question === e.question)
-        k.examples = upsert(k.examples, { id: prev?.id ?? newId('e'), question: String(e.question).slice(0, 500), sql: e.sql, note: String(e.note ?? '').slice(0, 500), createdAt: e.createdAt ?? Date.now() }).slice(-500)
+        let target
+        try { target = this.scopedDatasource(ds, e.queryScope ?? e.slsScope) } catch { count.invalid++; continue }
+        const prev = k.examples.find(x => x.question === e.question && this.matchesScope(target, x))
+        k.examples = upsert(k.examples, { id: prev?.id ?? newId('e'), question: String(e.question).slice(0, 500), sql: e.sql, note: String(e.note ?? '').slice(0, 500), createdAt: e.createdAt ?? Date.now(), ...this.scopeFields(target) }).slice(-500)
         count.examples++
       }
       if (!dryRun) this.state.knowledge[ds.id] = k
@@ -490,19 +549,26 @@ export const methods = {
 
   // ------------------------------------------------------- semantic layer
 
-  knowledgeFor(id) {
+  knowledgeFor(id, ds) {
     const k = this.state.knowledge[id] ?? {}
-    return { glossary: k.glossary ?? [], metrics: k.metrics ?? [], notes: k.notes ?? {}, examples: k.examples ?? [] }
+    const scoped = rows => ds ? rows.filter(r => this.matchesScope(ds, r)) : rows
+    return { glossary: k.glossary ?? [], metrics: scoped(k.metrics ?? []), notes: k.notes ?? {}, examples: scoped(k.examples ?? []) }
   },
 
-  getKnowledge(datasourceId) {
-    this.requireDatasource(datasourceId)
-    return this.knowledgeFor(datasourceId)
+  getKnowledge(datasourceId, queryScope) {
+    const ds = this.requireDatasource(datasourceId)
+    if (!queryScope) return this.knowledgeFor(ds.id)
+    return this.knowledgeFor(ds.id, this.scopedDatasource(ds, queryScope))
   },
 
-  async saveKnowledgeItem({ datasourceId, kind, item }) {
+  async saveKnowledgeItem({ datasourceId, kind, item, queryScope, slsScope }) {
     const ds = this.requireDatasource(datasourceId)
     const k = this.knowledgeFor(ds.id)
+    const scopeFor = list => {
+      const prev = item?.id && list.find(r => r.id === item.id)
+      const explicit = queryScope ?? slsScope ?? item?.queryScope ?? item?.slsScope ?? prev?.queryScope ?? prev?.slsScope
+      return this.scopeFields(this.scopedDatasource(ds, explicit))
+    }
     if (kind === 'note') {
       const key = requireText(item?.key, 'key', 200)
       const text = String(item?.text ?? '').trim().slice(0, 1000)
@@ -520,6 +586,7 @@ export const methods = {
     } else if (kind === 'metric') {
       const entry = {
         id: item?.id || newId('m'),
+        ...scopeFor(k.metrics),
         name: requireText(item?.name, 'name', 60),
         expression: requireText(item?.expression, 'expression', 500),
         table: String(item?.table ?? '').trim().slice(0, 64),
@@ -535,6 +602,7 @@ export const methods = {
       const sql = requireText(item?.sql, 'sql', 20000)
       admitSql(sql, { dialect: ds.type ?? 'mysql' })
       const entry = { id: item?.id || newId('e'), question: requireText(item?.question, 'question', 500), sql, note: String(item?.note ?? '').slice(0, 500), createdAt: item?.createdAt ?? Date.now() }
+      Object.assign(entry, scopeFor(k.examples))
       k.examples = upsert(k.examples, entry).slice(-500)
     } else {
       throw new UserError('nl2sql/invalid', `unknown knowledge kind ${kind}`)
@@ -557,8 +625,8 @@ export const methods = {
   },
 
   /** Rank stored examples and glossary/metric entries against a question (character bigram overlap, works for Chinese). */
-  searchKnowledge(datasourceId, question, limit = 5) {
-    const k = this.knowledgeFor(datasourceId)
+  searchKnowledge(datasourceId, question, limit = 5, ds = this.findDatasource(datasourceId)) {
+    const k = this.knowledgeFor(datasourceId, ds)
     const grams = textGrams
     const q = grams(question)
     const score = (text) => {

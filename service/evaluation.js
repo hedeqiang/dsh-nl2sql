@@ -4,6 +4,7 @@
  */
 import { compareResults, scoreSql } from '../analysis.js'
 import { UserError, newId } from './shared.js'
+import { savedScope } from './dashboards.js'
 
 export const methods = {
   // ------------------------------------------------------------ evaluation
@@ -12,7 +13,7 @@ export const methods = {
   evalSet(datasourceId) {
     const k = this.knowledgeFor(datasourceId)
     const meta = this.state.evals[datasourceId] ?? {}
-    return k.examples.map(e => ({ id: e.id, question: e.question, sql: e.sql, enabled: meta[e.id]?.enabled !== false, lastStatus: meta[e.id]?.lastStatus ?? null }))
+    return k.examples.map(e => ({ id: e.id, question: e.question, sql: e.sql, ...savedScope(e), enabled: meta[e.id]?.enabled !== false, lastStatus: meta[e.id]?.lastStatus ?? null }))
   },
 
   async setEvalCase({ datasourceId, id, enabled }) {
@@ -39,16 +40,16 @@ export const methods = {
     const worker = async () => {
       while (queue.length && !this.disposed) {
         const c = queue.shift()
-        const item = { id: c.id, question: c.question, expectedSql: c.sql, status: 'error' }
+        const item = { id: c.id, question: c.question, expectedSql: c.sql, status: 'error', ...savedScope(c) }
         const started = Date.now()
         try {
-          const expected = await this.runQuery({ sql: c.sql, datasourceId: ds.id, title: `评测基准 · ${c.question}`.slice(0, 120), source: 'eval', confirmScan: true, useCache: true })
+          const expected = await this.runQuery({ sql: c.sql, datasourceId: ds.id, ...savedScope(c), title: `评测基准 · ${c.question}`.slice(0, 120), source: 'eval', confirmScan: true, useCache: true })
           let actual
           if (mode === 'sql') {
-            actual = await this.runQuery({ sql: c.sql, datasourceId: ds.id, title: `评测 · ${c.question}`.slice(0, 120), source: 'eval', confirmScan: true })
+            actual = await this.runQuery({ sql: c.sql, datasourceId: ds.id, ...savedScope(c), title: `评测 · ${c.question}`.slice(0, 120), source: 'eval', confirmScan: true })
             item.actualSql = c.sql
           } else {
-            const got = await this.askAgent({ datasourceId: ds.id, question: c.question, excludeExampleId: c.id })
+            const got = await this.askAgent({ datasourceId: ds.id, ...savedScope(c), question: c.question, excludeExampleId: c.id })
             item.sessionId = got.sessionId
             item.answer = got.text.slice(0, 2000)
             if (!got.resultIds.length) throw new Error('Agent 没有执行查询')
@@ -103,13 +104,15 @@ export const methods = {
   },
 
   /** Ask a fresh nl2sql session one question and wait for the answer (evaluation). */
-  async askAgent({ datasourceId, question, excludeExampleId, timeoutMs = 300000 }) {
+  async askAgent({ datasourceId, queryScope, slsScope, question, excludeExampleId, timeoutMs = 300000 }) {
     if (!this.ctx.get('sessionController')) throw new UserError('nl2sql/unavailable', '当前 Harness 不支持程序化创建会话，无法用 Agent 模式评测；请改用「仅回放 SQL」模式')
     const requestId = `eval-${newId('q')}`
     const prepare = async (sid) => {
       this.state.sessions[sid] = datasourceId
       this.state.sessionActors ??= {}
-      this.state.sessionActors[sid] = { id: 'eval', name: '评测', kind: 'eval' }
+      const scope = savedScope({ queryScope, slsScope })
+      this.state.sessionActors[sid] = { id: 'eval', name: '评测', kind: 'eval', datasourceIds: [datasourceId], ...scope }
+      if (scope.queryScope) await this.setQueryScope({ sessionId: sid, datasourceId, ...scope })
       if (excludeExampleId) { this.state.evalExclusions ??= {}; this.state.evalExclusions[sid] = excludeExampleId }
       await this.save()
     }

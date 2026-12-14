@@ -27,7 +27,7 @@
       settings: () => svg(15, [h('path', { key: 1, d: 'M2.5 4.5h7M12.5 4.5h1M2.5 11.5h1M6.5 11.5h7' }), h('circle', { key: 2, cx: 11, cy: 4.5, r: 1.5 }), h('circle', { key: 3, cx: 5, cy: 11.5, r: 1.5 })]),
     }
 
-    function AdminArea({ t, ctx, section, sub, onNavigate, ds, datasources }) {
+    function AdminArea({ t, ctx, section, sub, onNavigate, ds, datasources, onBrowse }) {
       const counts = useAsync(() => Promise.all([call('listAlerts').catch(() => []), call('listReports').catch(() => []), call('listChannels').catch(() => []), call('listUsers').catch(() => [])]), [section], [])
       const [alerts, reports, channels, users] = counts.value ?? []
       const badge = { sources: datasources.length, members: users?.length, automation: (alerts?.length ?? 0) + (reports?.length ?? 0), push: channels?.length }
@@ -44,7 +44,7 @@
             k === 'automation' && firing > 0 ? h('span', { className: 'n2s-navbadge err', title: t('al.firing') }, firing) : badge[k] ? h('span', { className: 'n2s-navbadge' }, badge[k]) : null))].filter(Boolean)
           })),
         h('div', { className: 'n2s-adminbody' },
-          section === 'sources' ? h(SourcesTab, { t, datasources }) :
+          section === 'sources' ? h(SourcesTab, { t, datasources, onBrowse }) :
           section === 'members' ? h(MembersTab, { t, datasources }) :
           section === 'automation' ? h(React.Fragment, null,
             h('div', { className: 'n2s-seg', role: 'tablist', style: { marginBottom: 16 } },
@@ -84,11 +84,33 @@
         useEffect(() => { refreshDatasources() }, [])
         const ds = datasources.find(d => d.current) ?? datasources[0]
         const needsSource = loaded && datasources.length === 0 && ['schema', 'knowledge'].includes(nav.tab)
-        const ask = useCallback((question) => {
+        // Tab navigation keeps the page selection without moving a running chat.
+        const pageScopes = useRef(new Map())
+        const pageKey = d => JSON.stringify([d?.id, d?.type, d?.host, d?.port, d?.user, d?.updatedAt])
+        const initialScope = pageScopes.current.get(pageKey(ds))
+        const rememberScope = scope => {
+          if (scope) pageScopes.current.set(pageKey(ds), scope)
+          else pageScopes.current.delete(pageKey(ds))
+        }
+        const onBrowse = async (connection, scope) => {
+          if (connection.id !== ds?.id) {
+            await call('setCurrent', { id: connection.id })
+            await refreshDatasources()
+            const current = store.get()
+            if (current.error || !current.datasources.some(d => d.id === connection.id && d.current)) throw new Error(current.error || t('scope.switchFailed'))
+          }
+          pageScopes.current.set(pageKey(connection), scope)
+          await guardedNav({ tab: 'ask' })
+        }
+        const ask = useCallback((question, queryScope) => {
           if (!ds) return
-          const pending = addPendingAsk(ds.id, question)
+          const scope = queryScope ?? initialScope ?? (ds.type === 'sls' ? slsPickerScope(ds) : undefined)
+          const pending = addPendingAsk(ds.id, question, scope)
+          // The first turn may start before the composer can bind its new session.
+          const prefix = ds.type === 'sls' ? `[SLS ${JSON.stringify({ datasource: ds.id, ...scope })}]` : `[queryScope ${JSON.stringify({ datasource: ds.id, queryScope: scope })}]`
+          const prompt = scope && (ds.type === 'sls' || JSON.stringify(scope) !== JSON.stringify(scopeDefaults(ds))) ? `${prefix}\n${question}` : question
           try {
-            const r = ctx.uiWorkspace.startSession(undefined, { agentPreset: PRESET, prompt: question, whenDraftExists: 'replace' })
+            const r = ctx.uiWorkspace.startSession(undefined, { agentPreset: PRESET, prompt, whenDraftExists: 'replace' })
             // Hosts that return the new session id (directly or as a promise) pin the ask to it.
             const adopt = (id) => { if (typeof id === 'string' && id) pending.sessionId = id }
             if (r && typeof r.then === 'function') r.then(adopt, () => {}); else adopt(r)
@@ -96,7 +118,7 @@
             const i = pendingAsks.indexOf(pending); if (i >= 0) pendingAsks.splice(i, 1)
             notifyError(e)
           }
-        }, [ds?.id])
+        }, [ds, initialScope])
         fbCtx.openSession = (id) => ctx.uiWorkspace.openSession(id)
         fbCtx.navigate = (patch) => { guardedNav(patch) }
         const tabs = [...PRIMARY_TABS, 'admin']
@@ -122,19 +144,19 @@
                   ds && h('span', { className: 'meta' }, typeLabel(t, ds.type)),
                   Icon.chev(10),
                   h('select', { 'aria-label': t('ds.select'), value: ds?.id ?? '', onChange: async (e) => { const id = e.target.value; try { await call('setCurrent', { id }) } catch (err) { notifyError(err) } refreshDatasources() } },
-                    datasources.map(d => h('option', { key: d.id, value: d.id }, `${d.name} · ${typeLabel(t, d.type)}${d.type === 'sqlite' ? '' : ` · ${d.database}`}`))))),
+                    datasources.map(d => h('option', { key: d.id, value: d.id }, [d.name, typeLabel(t, d.type), d.type === 'sls' ? slsDefaultLocation(t, d) : d.type !== 'sqlite' && d.database].filter(Boolean).join(' · ')))))),
               h('div', { className: 'n2s-tabs', role: 'tablist', 'aria-label': t('page.title'), onKeyDown: onTabKey }, PRIMARY_TABS.map(tabBtn), h('span', { className: 'n2s-grow' }), tabBtn('admin'))),
             h('div', { className: 'n2s-body', role: 'tabpanel', 'aria-labelledby': `n2s-tab-${nav.tab}` },
               error && h('div', { className: 'n2s-notice err', style: { marginBottom: 12 } }, error),
               !loaded ? h('div', { style: { display: 'grid', gap: 12 } }, h('div', { className: 'n2s-skel', style: { height: 120 } }), h('div', { className: 'n2s-skel', style: { height: 60 } })) :
                 needsSource ? h(EmptySourceHint, { t, onGo: () => guardedNav({ tab: 'admin', section: 'sources' }) }) :
-                nav.tab === 'ask' ? h(AskTab, { t, ds, datasources, onAsk: ask, presetReady: true, onNavigate: guardedNav }) :
-                nav.tab === 'schema' ? h(SchemaTab, { t, ds, onAskTable: (tb) => ask(fmt(t, 'ask.tablePrompt', { name: tb.name, comment: paren(tb.comment) })) }) :
-                nav.tab === 'knowledge' ? h(KnowledgeTab, { key: `kb:${ds?.id ?? ''}`, t, ds }) :
+                nav.tab === 'ask' ? h(AskTab, { t, ds, initialScope, rememberScope, datasources, onAsk: ask, presetReady: true, onNavigate: guardedNav }) :
+                nav.tab === 'schema' ? h(SchemaTab, { key: JSON.stringify([ds.id, initialScope]), t, ds, initialScope, rememberScope, onAskTable: (tb, scope) => ask(fmt(t, 'ask.tablePrompt', { name: tb.name, comment: paren(tb.comment) }), scope) }) :
+                nav.tab === 'knowledge' ? h(KnowledgeTab, { key: `kb:${ds?.id ?? ''}`, t, ds, initialScope, rememberScope }) :
                 nav.tab === 'results' ? h(ResultWorkspace, { t, datasources, onHistory: () => guardedNav({ tab: 'history' }) }) :
                 nav.tab === 'history' ? h(HistoryTab, { t, datasources, onOpenSession: (id) => ctx.uiWorkspace.openSession(id) }) :
                 nav.tab === 'dashboard' ? h(DashboardTab, { t, ds, datasources }) :
-                h(AdminArea, { t, ctx, section: adminSections().includes(nav.section) ? nav.section : 'sources', sub: nav.sub, onNavigate: guardedNav, ds, datasources })))))
+                h(AdminArea, { t, ctx, section: adminSections().includes(nav.section) ? nav.section : 'sources', sub: nav.sub, onNavigate: guardedNav, ds, datasources, onBrowse })))))
       }
     }
 
