@@ -8,6 +8,8 @@
         h('path', { d: 'M4.5 11.7v6.5c0 1.55 3.36 2.8 7.5 2.8 1 0 1.96-.07 2.83-.2' }),
         h('path', { d: 'M17 15.5v5M19.5 17.5v3M14.5 18.5v2', strokeWidth: 1.8 })),
       chev: (size = 12) => svg(size, [h('path', { key: 1, d: 'M4 6l4 4 4-4' })]),
+      logs: (size = 15) => svg(size, [h('path', { key: 1, d: 'M2 4h.5M5.5 4H14M2 8h.5M5.5 8H14M2 12h.5M5.5 12H14' })]),
+      json: (size = 15) => svg(size, [h('path', { key: 1, d: 'M6 2H5a1.5 1.5 0 0 0-1.5 1.5V6L2 8l1.5 2v2.5A1.5 1.5 0 0 0 5 14h1M10 2h1a1.5 1.5 0 0 1 1.5 1.5V6L14 8l-1.5 2v2.5A1.5 1.5 0 0 1 11 14h-1' })]),
       check: (size = 14) => svg(size, [h('path', { key: 1, d: 'M3.5 8.5l3 3 6-7' })], { strokeWidth: 1.8 }),
       more: (size = 16) => svg(size, [h('circle', { key: 1, cx: 3.5, cy: 8, r: .9, fill: 'currentColor' }), h('circle', { key: 2, cx: 8, cy: 8, r: .9, fill: 'currentColor' }), h('circle', { key: 3, cx: 12.5, cy: 8, r: .9, fill: 'currentColor' })]),
       code: (size = 15) => svg(size, [h('path', { key: 1, d: 'M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5' })]),
@@ -83,4 +85,3 @@
       useEffect(() => () => clearTimeout(timer.current), [])
       return [msg, (text) => { setMsg(text); clearTimeout(timer.current); timer.current = setTimeout(() => setMsg(null), 1600) }]
     }
-

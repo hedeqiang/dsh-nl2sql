@@ -55,6 +55,7 @@ export class ResultStore {
       );
       CREATE INDEX IF NOT EXISTS records_kind_at ON records(kind, at DESC);
       CREATE INDEX IF NOT EXISTS records_kind_ref ON records(kind, ref, at DESC);
+      CREATE INDEX IF NOT EXISTS records_session_at ON records(kind, json_extract(body, '$.sessionId'), at DESC);
     `)
     this.putStmt = this.db.prepare('INSERT OR REPLACE INTO results (id, created_at, datasource_id, title, bytes, body) VALUES (?, ?, ?, ?, ?, ?)')
     this.getStmt = this.db.prepare('SELECT body FROM results WHERE id = ?')
@@ -147,9 +148,10 @@ export class ResultStore {
    * Newest-first records with optional ref / status filters and a JS predicate
    * applied while scanning (stops after `limit` matches).
    */
-  listRecords(kind, { ref, status, limit = 100, since, filter } = {}) {
+  listRecords(kind, { ref, status, limit = 100, since, sessionId, filter } = {}) {
     const where = ['kind = ?']
     const args = [kind]
+    if (sessionId) { where.push("json_extract(body, '$.sessionId') = ?"); args.push(sessionId) }
     if (ref !== undefined && ref !== null) { where.push('ref = ?'); args.push(ref) }
     if (status) { where.push('status = ?'); args.push(status) }
     if (since) { where.push('at >= ?'); args.push(since) }

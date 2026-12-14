@@ -1,16 +1,49 @@
     // ------------------------------------------------------------ IM push
 
+    // A conversation may mount many finalized replies together. Share only the
+    // in-flight count request so a newly completed turn always gets fresh data.
+    const replyCountRequests = new Map()
+    function readReplyCounts(sessionId) {
+      if (!replyCountRequests.has(sessionId)) {
+        replyCountRequests.set(sessionId, call('replyResultCounts', { sessionId, includeIds: true }).finally(() => replyCountRequests.delete(sessionId)))
+      }
+      return replyCountRequests.get(sessionId)
+    }
+
+    function ReplyActions({ t, sessionId, messageId }) {
+      const { datasources } = useStore(s => s)
+      const [open, setOpen] = useState(false)
+      const counts = useAsync(async () => {
+        try {
+          const first = await readReplyCounts(sessionId)
+          // A request shared with an earlier message may predate this reply.
+          if (first?.[messageId] != null) return first[messageId]
+          return (await readReplyCounts(sessionId))?.[messageId] ?? 0
+        } catch (e) {
+          if (e.code !== 'nl2sql/unknown-method') throw e
+          const { resultIds = [], titles, entries } = await call('previewAssistantMessage', { sessionId, messageId })
+          return { resultIds, titles, entries }
+        }
+      }, [sessionId, messageId])
+      const preview = counts.value?.resultIds ? counts.value : null
+      const ids = preview?.resultIds ?? (Array.isArray(counts.value) ? counts.value : null)
+      const count = ids ? ids.length : counts.value ?? 0
+      const label = count ? fmt(t, 'ws.replyCount', { n: count }) : t('tab.results')
+      return h('div', { className: 'n2s-reply-actions' },
+        (counts.error || count > 0) && h('button', { type: 'button', className: 'n2s-reply-results', title: label, 'aria-label': label,
+          'aria-haspopup': 'dialog', 'aria-expanded': open, 'data-action-ongoing': open ? 'true' : undefined, onClick: () => setOpen(true) },
+          Icon.table(14), t('tab.results'), count > 0 && h('b', null, count)),
+        h(ShareButton, { t, message: { sessionId, messageId } }),
+        open && h(ResultDialog, { t, datasources, sessionId, messageId, replyIds: ids, preview, onClose: () => setOpen(false) }))
+    }
+
     function makeReplyAction(ctx) {
       return function Nl2SqlReplySend({ messageId, sessionId }) {
         const t = useMemo(() => ctx.locale.bind(NS), [])
         const info = useSyncExternalStore(sessionInfoCache.subscribe, () => sessionInfoCache.get()[sessionId], () => sessionInfoCache.get()[sessionId])
-        const [open, setOpen] = useState(false)
         useEffect(() => { if (sessionId && !info) loadSessionInfo(sessionId) }, [sessionId])
-        if (!info || info.preset !== PRESET) return null
-        return h(React.Fragment, null,
-          h('button', { type: 'button', className: 'n2s-reply-send', title: t('im.sendReply'), 'aria-label': t('im.sendReply'), onClick: () => setOpen(true) },
-            h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'M14 2 7 9M14 2l-4.5 12-2.5-5-5-2.5L14 2z' }))),
-          open && h(SendDialog, { t, initial: { title: '', message: { sessionId, messageId } }, onClose: () => setOpen(false) }))
+        if (!info || (info.preset !== PRESET && !info.boundDatasourceId)) return null
+        return h(ReplyActions, { key: `${sessionId}:${messageId}`, t, sessionId, messageId })
       }
     }
 
@@ -78,6 +111,7 @@
     }
 
     const channelStore = createStore({ list: null })
+    let initialChannels
     async function refreshChannels() {
       try {
         const list = await call('listChannels')
@@ -87,7 +121,9 @@
     function useChannels() {
       const get = () => channelStore.get().list
       const list = useSyncExternalStore(channelStore.subscribe, get, get)
-      useEffect(() => { if (list === null) refreshChannels() }, [])
+      useEffect(() => {
+        if (list === null) initialChannels ??= refreshChannels().finally(() => { initialChannels = null })
+      }, [])
       return list ?? []
     }
 

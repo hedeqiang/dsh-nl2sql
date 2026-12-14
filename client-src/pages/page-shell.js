@@ -1,10 +1,10 @@
     // ---------------------------------------------------------- page shell
-    // Five everyday tabs on top; administration lives behind one "管理" tab with
+    // Everyday tabs on top; administration lives behind one "管理" tab with
     // a left-hand section nav. The current location is kept in the URL hash-free
     // local state and remembered per browser (localStorage) so a refresh lands
     // where the user was.
 
-    const PRIMARY_TABS = ['ask', 'dashboard', 'schema', 'knowledge', 'history']
+    const PRIMARY_TABS = ['ask', 'results', 'dashboard', 'schema', 'knowledge', 'history']
     const BASE_ADMIN_SECTIONS = ['sources', 'members', 'automation', 'push', 'settings']
     // Feature sections (extend.adminSections) go before 设置.
     const adminSections = () => [...BASE_ADMIN_SECTIONS.slice(0, -1), ...extend.adminSections.map(x => x.id), 'settings']
@@ -109,9 +109,9 @@
         const tabBtn = (k) => h('button', { key: k, type: 'button', role: 'tab', id: `n2s-tab-${k}`, className: `n2s-tab${k === 'admin' ? ' admin' : ''}`, tabIndex: nav.tab === k ? 0 : -1, 'aria-selected': nav.tab === k, onClick: () => { guardedNav({ tab: k }) } },
           k === 'admin' && AdminIcons.settings(), t(`tab.${k}`))
         const status = ds?.lastTestOk == null ? 'off' : ds.lastTestOk ? '' : 'err'
-        const showPicker = datasources.length > 0 && nav.tab !== 'admin'
+        const showPicker = datasources.length > 0 && !['admin', 'results', 'history'].includes(nav.tab)
         return h('div', { className: 'n2s-page' },
-          h('div', { className: 'n2s-scroll' }, h('div', { className: `n2s-content${nav.tab === 'admin' ? ' wide' : ''}` },
+          h('div', { className: 'n2s-scroll' }, h('div', { className: `n2s-content${['admin', 'results'].includes(nav.tab) ? ' wide' : ''}` },
             h('div', { className: 'n2s-top' },
               h('div', { className: 'n2s-heading' },
                 h('h1', null, t('page.title')),
@@ -131,6 +131,7 @@
                 nav.tab === 'ask' ? h(AskTab, { t, ds, datasources, onAsk: ask, presetReady: true, onNavigate: guardedNav }) :
                 nav.tab === 'schema' ? h(SchemaTab, { t, ds, onAskTable: (tb) => ask(fmt(t, 'ask.tablePrompt', { name: tb.name, comment: paren(tb.comment) })) }) :
                 nav.tab === 'knowledge' ? h(KnowledgeTab, { key: `kb:${ds?.id ?? ''}`, t, ds }) :
+                nav.tab === 'results' ? h(ResultWorkspace, { t, datasources, onHistory: () => guardedNav({ tab: 'history' }) }) :
                 nav.tab === 'history' ? h(HistoryTab, { t, datasources, onOpenSession: (id) => ctx.uiWorkspace.openSession(id) }) :
                 nav.tab === 'dashboard' ? h(DashboardTab, { t, ds, datasources }) :
                 h(AdminArea, { t, ctx, section: adminSections().includes(nav.section) ? nav.section : 'sources', sub: nav.sub, onNavigate: guardedNav, ds, datasources })))))
@@ -147,4 +148,3 @@
     function typeLabel(t, type) {
       return type === 'sqlite' || type === 'sls' ? t(`type.${type}`) : (TYPE_LABEL[type] ?? type)
     }
-

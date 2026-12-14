@@ -198,6 +198,7 @@ export const methods = {
     this.records.put('history', {
       id: newId('h'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, sessionId: sessionId ?? null,
       source: source ?? 'ui', title: title ? String(title).slice(0, 120) : '', sql, status,
+      ...(resultId ? { fields: this.results.get(resultId)?.columns.map(c => c.name), logstore: ds.logstore } : {}),
       ...(cached ? { cached: true } : {}),
       ...(who ? { actor: { id: who.id, name: who.name, kind: who.kind } } : {}),
       ...(error ? { error: String(error).slice(0, 500) } : {}),

@@ -106,6 +106,7 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     const host = document.createElement('div'); document.body.appendChild(host)
     const r2 = createRoot(host)
     await act(async () => { r2.render(React.createElement(View, { phase: 'result', block: { meta: { resultId: 'r1' }, call: { argsRaw: '{}' } } })) }); await settle(50)
+    await clickEl(host.querySelector('[aria-label="展开查询卡片"]'))
     const trg = [...host.querySelectorAll('button[aria-haspopup=menu]')].find(b => b.getAttribute('aria-label') === '更多操作')
     await clickEl(trg)
     const item = [...document.querySelectorAll('.n2s-menu button')].find(b => b.textContent.includes('预测未来 7 天'))

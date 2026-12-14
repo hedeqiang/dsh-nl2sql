@@ -39,6 +39,7 @@
         const meta = settled ? block.meta : undefined
         const args = parseArgs(settled ? block.call?.argsRaw : block?.argsRaw)
         const [results, setResults] = useState(null)
+        useResultSignal(props.sessionId, meta?.results?.find(r => r.resultId)?.resultId)
         useEffect(() => {
           if (!settled || block.isError || !meta?.results) return
           let alive = true
@@ -80,6 +81,8 @@
         const args = settled ? parseArgs(block.call?.argsRaw) : parseArgs(block?.argsRaw)
         const question = useToolQuestion(props)
         const intermediate = kind === 'query' && (meta?.hidden || args.show === false)
+        const compact = kind !== 'chart' && !intermediate
+        useResultSignal(props.sessionId, !block.isError && kind !== 'chart' && meta?.resultId)
         const [expanded, setExpanded] = useState(false)
         const [result, setResult] = useState(null)
         const [state, setState] = useState('idle')
@@ -88,15 +91,15 @@
           setState('loading')
           try {
             let r = rerun ? null : await call('getResult', { resultId: meta.resultId })
-            if (!r && rerun) r = await call('runQuery', { sql: meta.sql, datasourceId: meta.datasourceId, title: meta.title, chart: meta.chart })
+            if (!r && rerun) r = await call('runQuery', { sql: meta.sql, datasourceId: meta.datasourceId, sessionId: props.sessionId, title: meta.title, chart: meta.chart })
             if (r) { setResult(r); setState('ok') } else setState('expired')
           } catch (e) {
             setState('error'); setResult({ error: e.message })
           }
-        }, [meta?.resultId])
+        }, [meta?.resultId, props.sessionId])
         useEffect(() => {
-          if (settled && !block.isError && (!intermediate || expanded) && state === 'idle') load(false)
-        }, [settled, block.isError, intermediate, expanded, state, load])
+          if (settled && !block.isError && (expanded || (!intermediate && (!compact || meta?.rowCount == null))) && state === 'idle') load(false)
+        }, [settled, block.isError, intermediate, compact, meta?.rowCount, expanded, state, load])
         const title = args.title || (kind === 'chart' ? t('tool.chart') : t('tool.query'))
         if (!settled) {
           return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-spin n2s-muted' }), h('span', { className: 'n2s-muted' }, t('tool.running')), h('span', null, title)),
@@ -122,6 +125,22 @@
               down: (comment) => props.inputActions?.setDraft?.(fmt(t, 'fb.followup', { title: result.title || t('tool.query'), comment: comment || t('fb.followupDefault') })),
             },
           }))
+        if (compact) {
+          const item = state === 'ok' ? result : meta
+          const name = item.title || args.title || item.columns?.map(c => c.name).join(' · ') || title
+          const toggle = t(expanded ? 'ws.collapse' : 'ws.expand')
+          const summary = h(React.Fragment, null, Icon.check(),
+            h('span', { className: 'n2s-summary-status' }, t('ws.done')),
+            h('strong', { className: 'n2s-ellipsis', title: name }, name),
+            item.rowCount != null && h('span', null, fmt(t, 'result.rows', { count: item.rowCount }), item.truncated ? t('result.truncated') : ''),
+            item.elapsedMs != null && h('span', { className: 'n2s-summary-time' }, `${item.elapsedMs} ms`))
+          return h('div', { className: 'n2s-toolcard n2s-summary' },
+            h('div', { className: 'n2s-summary-line' },
+              h(ResultLauncher, { t, result: item, sessionId: props.sessionId, summary }),
+              h(ShareButton, { t, items: [item] }),
+              h('button', { type: 'button', className: 'n2s-iconbtn', 'aria-label': toggle, title: toggle, 'aria-expanded': expanded, onClick: () => setExpanded(v => !v) }, Icon.chev(14))),
+            expanded ? content : h(FreshnessResultPanel, { t, result: item }))
+        }
         return h('div', { className: intermediate ? 'n2s-toolcard n2s-stepinfo' : 'n2s-toolcard' },
           intermediate ? h('details', { onToggle: e => setExpanded(e.currentTarget.open) },
             h('summary', null, t('tool.intermediate'), ' · ', title), expanded && content) : content)

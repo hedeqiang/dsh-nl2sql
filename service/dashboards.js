@@ -145,10 +145,11 @@ export const methods = {
     return list
   },
 
-  listHistory({ limit = 100, datasourceId, status, source, search, actorId } = {}) {
+  listHistory({ limit = 100, datasourceId, status, source, search, actorId, resultsOnly, sessionId } = {}) {
     const q = search ? String(search).toLowerCase() : ''
-    return this.records.list('history', { limit: Math.min(limit, 1000), ref: datasourceId, filter: (h) =>
+    return this.records.list('history', { limit: Math.min(limit, 1000), ref: datasourceId, sessionId, filter: (h) =>
       (!actorId || h.actor?.id === actorId) &&
+      (!resultsOnly || h.resultId) &&
       (!status || h.status === status || (status === 'ok' && h.status === undefined)) &&
       (!source || h.source === source) &&
       (!q || h.sql.toLowerCase().includes(q) || (h.title ?? '').toLowerCase().includes(q)) })

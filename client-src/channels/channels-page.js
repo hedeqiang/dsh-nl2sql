@@ -35,7 +35,7 @@
       useEffect(() => {
         const prev = document.activeElement
         setTimeout(() => box.current?.querySelector('[data-autofocus], input:not([type=checkbox]), select, button:not(.n2s-modal-x)')?.focus(), 0)
-        const onKey = (e) => { if (e.key === 'Escape' && !feedbackStore.get().dialog) { e.stopPropagation(); onClose() } }
+        const onKey = (e) => { if (e.key === 'Escape' && !feedbackStore.get().dialog && !document.querySelector('.n2s-send-dialog') && !box.current?.querySelector('[aria-haspopup=menu][aria-expanded=true]')) { e.stopPropagation(); onClose() } }
         document.addEventListener('keydown', onKey)
         return () => { document.removeEventListener('keydown', onKey); prev?.focus?.() }
       }, [])

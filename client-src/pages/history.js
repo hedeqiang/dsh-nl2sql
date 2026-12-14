@@ -66,6 +66,7 @@
                 h('button', { type: 'button', className: 'n2s-iconbtn', style: { position: 'absolute', top: 6, right: 6 }, title: t('result.copy'), 'aria-label': t('result.copy'), onClick: () => navigator.clipboard?.writeText(r.sql) }, Icon.copy(14))),
               h('div', { className: 'n2s-row' },
                 h('span', { className: 'n2s-faint n2s-small n2s-grow' }, new Date(r.at).toLocaleString(uiLocale())),
+                r.resultId && h(ResultLauncher, { t, result: r, sessionId: r.sessionId }),
                 r.sessionId && h('button', { type: 'button', className: 'n2s-btn small ghost', onClick: () => onOpenSession(r.sessionId) }, Icon.external(13), t('hist.openSession')),
                 h('button', {
                   type: 'button', className: 'n2s-btn small',

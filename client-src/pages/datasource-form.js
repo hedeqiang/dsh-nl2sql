@@ -8,35 +8,97 @@
     ]
     const TYPE_LABEL = { ...Object.fromEntries(DS_TYPES.map(x => [x.id, x.label])), sqlite: 'SQLite' }
 
-    function SlsFields({ t, form, setForm, busy, setBusy, setError, setTest, field }) {
+    function SlsFields({ t, form, setForm, busy, setTest, field }) {
       const [lists, setLists] = useState({})
-      useEffect(() => { setLists({}) }, [form.host, form.accessKeyId, form.accessKeySecret])
-      const load = async (key) => {
-        setBusy(true); setError(null)
-        try {
-          const { id, host, database, accessKeyId, accessKeySecret } = form
-          const names = await call('listSlsResources', { id, host, accessKeyId, accessKeySecret, database: key === 'logstore' ? database : undefined })
-          setLists(prev => ({ ...prev, [key]: names }))
-        } catch (e) { setError(e.message) }
-        finally { setBusy(false) }
+      const [open, setOpen] = useState(null)
+      const [filterKey, setFilterKey] = useState(null)
+      const [active, setActive] = useState(-1)
+      const [failure, setFailure] = useState(null)
+      const [revision, setRevision] = useState(0)
+      const inputs = useRef({})
+      const { id, host, accessKeyId, accessKeySecret } = form
+      const database = open === 'logstore' ? form.database?.trim() : undefined
+      const names = lists[open]
+      useEffect(() => { setLists({}); setOpen(null) }, [id, host, accessKeyId, accessKeySecret])
+      useEffect(() => {
+        if (!open || names) return
+        // Ignore a late response after closing or changing the resource scope.
+        let cancelled = false
+        call('listSlsResources', { id, host, accessKeyId, accessKeySecret, database }).then(items => {
+          if (!cancelled) setLists(prev => ({ ...prev, [open]: items }))
+        }, e => { if (!cancelled) setFailure(e.message) })
+        return () => { cancelled = true }
+      }, [open, names, id, host, accessKeyId, accessKeySecret, database, revision])
+      const show = (key, refresh = false) => {
+        inputs.current[key].focus()
+        if (refresh) {
+          setLists(prev => ({ ...prev, [key]: undefined }))
+          setRevision(n => n + 1)
+        }
+        setOpen(key); setFailure(null); setActive(-1)
       }
       const resource = (key, label) => {
         const id = `n2s-sls-${key}`
-        const names = lists[key]
         const project = key === 'database'
-        return h('div', { className: 'n2s-field' },
+        const expanded = open === key
+        const enabled = !busy && (project || !!form.database?.trim())
+        const filter = filterKey === key ? (form[key] ?? '').toLowerCase() : ''
+        const items = expanded && names ? names.filter(n => n.toLowerCase().includes(filter)) : []
+        const loading = expanded && !names && !failure
+        const change = value => {
+          if (value === form[key]) return
+          setTest(null)
+          if (project) setLists(prev => ({ database: prev.database }))
+          setForm(f => ({ ...f, [key]: value, ...(project ? { logstore: '' } : {}) }))
+        }
+        const choose = value => {
+          change(value)
+          setFilterKey(null)
+          if (project) show('logstore')
+          else setOpen(null)
+        }
+        const onKeyDown = e => {
+          if (e.nativeEvent.isComposing || !enabled) return
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault()
+            if (!expanded) show(key)
+            else if (items.length) setActive(e.key === 'ArrowDown' ? (active + 1) % items.length : active <= 0 ? items.length - 1 : active - 1)
+          } else if (expanded && e.key === 'Escape') {
+            e.stopPropagation(); setOpen(null)
+          } else if (expanded && e.key === 'Enter') {
+            e.preventDefault()
+            if (items[active]) choose(items[active])
+            else setOpen(null)
+          }
+        }
+        const button = (title, icon, props) => h('button', { type: 'button', className: 'n2s-iconbtn', title, 'aria-label': title,
+          disabled: !enabled, onMouseDown: e => e.preventDefault(), ...props }, icon)
+        return h('div', { className: 'n2s-field n2s-sls' },
           h('label', { htmlFor: id }, label),
-          h('div', { className: 'n2s-row' },
-            h('input', { className: 'n2s-input', id, list: id + '-options', autoComplete: 'off', spellCheck: false, disabled: busy,
-              value: form[key] ?? '', placeholder: names ? fmt(t, 'ds.slsOptions', { count: names.length }) : t('ds.slsManual'),
+          h('div', { className: 'n2s-sls-control' },
+            h('input', { className: 'n2s-input', id, ref: el => { inputs.current[key] = el }, role: 'combobox',
+              'aria-expanded': expanded, 'aria-autocomplete': 'list', 'aria-controls': expanded ? id + '-options' : undefined,
+              'aria-activedescendant': expanded && items[active] ? `${id}-${active}` : undefined,
+              autoComplete: 'off', spellCheck: false, disabled: busy, value: form[key] ?? '',
+              placeholder: !project && !form.database?.trim() ? t('ds.slsProjectFirst')
+                : lists[key] ? fmt(t, 'ds.slsOptions', { count: lists[key].length }) : t('ds.slsManual'),
+              onClick: () => { if (enabled && !expanded) show(key) }, onBlur: () => setOpen(null), onKeyDown,
               onChange: e => {
-                const value = e.target.value
-                setTest(null)
-                if (project) setLists(prev => ({ database: prev.database }))
-                setForm(f => ({ ...f, [key]: value, ...(project ? { logstore: '' } : {}) }))
+                change(e.target.value)
+                if (lists[key]) setOpen(key)
+                setFilterKey(key); setActive(-1)
               } }),
-            h('datalist', { id: id + '-options' }, (names ?? []).map(name => h('option', { key: name, value: name }))),
-            h('button', { type: 'button', className: 'n2s-btn', disabled: busy || (!project && !form.database), onClick: () => load(key) }, t('ds.slsLoad'))))
+            button(`${t('ds.slsLoad')} ${label}`, Icon.chev(15), { 'aria-haspopup': 'listbox', 'aria-expanded': expanded,
+              onClick: () => expanded ? setOpen(null) : show(key) }),
+            button(`${t('ds.slsRefresh')} ${label}`, Icon.refresh(), { disabled: !enabled || loading,
+              onClick: () => show(key, true) }),
+            expanded && h('div', { className: 'n2s-sls-options', role: 'listbox', id: id + '-options', 'aria-label': label,
+              'aria-busy': loading, onMouseDown: e => e.preventDefault() },
+              items.length ? items.map((name, i) => h('div', { key: name, role: 'option', id: `${id}-${i}`,
+                'aria-selected': form[key] === name, className: active === i ? 'active' : '',
+                ref: active === i ? el => el?.scrollIntoView?.({ block: 'nearest' }) : undefined,
+                onClick: () => choose(name) }, name, form[key] === name && Icon.check()))
+                : h('div', { role: 'status', className: 'n2s-muted' }, failure || (loading ? t('pre.loading') : t(names?.length ? 'ds.slsNoMatch' : 'ds.slsEmpty'))))))
       }
       const secret = { type: 'password', placeholder: form.hasAccessKey ? t('ds.slsKeep') : '' }
       return h(React.Fragment, null,
@@ -125,7 +187,7 @@
           h('div', { className: 'n2s-seg n2s-engines', role: 'radiogroup', 'aria-label': t('ds.type') }, DS_TYPES.map(x => h('button', { key: x.id, type: 'button', role: 'radio', 'aria-checked': form.type === x.id, 'aria-pressed': form.type === x.id, disabled: busy || Boolean(initial?.id) && initial.type !== x.id, onClick: () => changeType(x.id) }, x.id === 'sls' ? t('type.sls') : x.label)))),
         h('div', { className: 'n2s-form' },
           field('name', t('ds.name'), { placeholder: t('ph.dsName') }),
-          isSls ? h(SlsFields, { t, form, setForm, busy, setBusy, setError, setTest, field }) : h(React.Fragment, null,
+          isSls ? h(SlsFields, { t, form, setForm, busy, setTest, field }) : h(React.Fragment, null,
             field('database', isEs ? t('ds.indexPattern') : t('ds.database'), { placeholder: isEs ? 'logs-*,orders' : '' }),
             field('host', t('ds.host')),
             field('port', t('ds.port'), { type: 'number' }),
@@ -182,5 +244,4 @@
       const [txt, color] = map[type] ?? ['DB', '#64748b']
       return h('span', { className: 'n2s-tile', style: { color, background: `color-mix(in srgb, ${color} 12%, transparent)` }, 'aria-hidden': true }, txt)
     }
-
 

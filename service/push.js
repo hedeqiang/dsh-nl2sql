@@ -6,61 +6,90 @@
  */
 import { UserError, newId } from './shared.js'
 
+async function replyEvents(ctx, sessionId) {
+  const live = ctx.get('agents')?.get(sessionId)
+  if (live) return live.session.snapshotEvents()
+  const query = ctx.get('sessionQuery')
+  if (query?.readSession) return (await query.readSession(sessionId)).events
+  if (query?.inspectSession) return (await query.inspectSession(sessionId, session => session.snapshotEvents())) ?? []
+  throw new UserError('nl2sql/unavailable', '无法读取会话内容')
+}
+
 export const methods = {
   // ------------------------------------------- assistant replies → IM
 
   /** Text of one assistant message of a session, for "send this reply to IM". */
   async assistantMessageText(sessionId, messageId) {
-    const read = (session) => {
-      for (const e of session.snapshotEvents()) {
-        if (e.type !== 'assistant/message' || e.data.message?.id !== messageId) continue
-        return e.data.message.content.filter(b => b.type === 'text').map(b => b.text).join('\n\n').trim()
-      }
-      return undefined
-    }
-    const live = this.ctx.get('agents')?.get(sessionId)
-    let text = live ? read(live.session) : undefined
-    if (text === undefined) {
-      const q = this.ctx.get('sessionQuery')
-      if (!q) throw new UserError('nl2sql/unavailable', '无法读取会话内容')
-      text = await q.inspectSession(sessionId, read)
-    }
+    const events = await replyEvents(this.ctx, sessionId)
+    const event = events.find(e => e.type === 'assistant/message' && e.data.message?.id === messageId)
+    const text = event?.data.message.content.filter(b => b.type === 'text').map(b => b.text).join('\n\n').trim()
     if (!text) throw new UserError('nl2sql/invalid', '这条回复没有文字内容')
     return text
   },
 
-  /** resultIds of nl2sql tool results in the same turn as an assistant message. */
-  async turnResultIds(sessionId, messageId) {
-    const read = (session) => {
-      const events = session.snapshotEvents()
-      const at = events.findIndex(e => e.type === 'assistant/message' && e.data.message?.id === messageId)
-      if (at < 0) return []
-      const turn = events[at].data.turn
-      const ids = []
-      for (const e of events) {
-        if (e.type !== 'tool/result' || e.data.turn !== turn) continue
-        const meta = e.data.meta
-        if (meta?.resultId) ids.push(meta.resultId)
-        for (const r of meta?.results ?? []) if (r.resultId) ids.push(r.resultId)
+  // Build counts for all mounted reply actions in one pass. No row data or
+  // assistant text is read for the badges. Never infer a turn from timestamps.
+  async replyResults({ sessionId, messageId, includeIds = false }) {
+    const messages = new Map(), turns = new Map(), tools = new Map()
+    for (const { type, data } of await replyEvents(this.ctx, sessionId)) {
+      if (data?.turn == null) continue
+      if (type === 'assistant/message' && data.message?.id) messages.set(data.message.id, data.turn)
+      if (type === 'tool/call') tools.set(data.callId, data.name)
+      const meta = data.meta
+      if (type !== 'tool/result' || data.error || data.message?.isError || !meta || meta.hidden) continue
+      const name = tools.get(data.message?.toolCallId ?? data.message?.source?.callId)
+      if (name && !name.startsWith('nl2sql_')) continue
+      for (const item of [meta, ...(Array.isArray(meta.results) ? meta.results : [])]) {
+        if (typeof item?.resultId !== 'string' || !item.resultId || item.error || item.hidden) continue
+        if (!turns.has(data.turn)) turns.set(data.turn, new Map())
+        turns.get(data.turn).set(item.resultId, item)
       }
-      return ids
     }
-    const live = this.ctx.get('agents')?.get(sessionId)
-    if (live) return read(live.session)
-    return (await this.ctx.get('sessionQuery')?.inspectSession(sessionId, read)) ?? []
+    if (messageId != null) return [...(turns.get(messages.get(messageId))?.values() ?? [])]
+    return Object.fromEntries([...messages].map(([id, turn]) => {
+      const results = turns.get(turn)
+      return [id, includeIds ? [...(results?.keys() ?? [])] : results?.size ?? 0]
+    }))
+  },
+
+  replyEntry(sessionId, item) {
+    // Old events may contain only the id. Fill missing labels from the saved
+    // snapshot without returning its data rows or running the query again.
+    const saved = (!item.title?.trim() || !item.datasourceName || item.rowCount == null || !item.columns?.length)
+      ? this.lookupResult(item.resultId) : null
+    const datasourceId = item.datasourceId || saved?.datasourceId
+    const ds = datasourceId ? this.findDatasource(datasourceId) : null
+    const columns = Array.isArray(item.columns) && item.columns.length ? item.columns : saved?.columns ?? []
+    return { resultId: item.resultId, sessionId, datasourceId, datasourceName: item.datasourceName || saved?.datasourceName || ds?.name,
+      title: item.title?.trim() || saved?.title, sql: item.sql || saved?.sql, rows: item.rowCount ?? saved?.rowCount,
+      at: item.createdAt ?? saved?.createdAt, source: 'agent', logstore: ds?.logstore,
+      fields: columns.map(c => typeof c === 'string' ? c : c?.name).filter(Boolean) }
+  },
+
+  async listReplyResults({ sessionId, messageId }) {
+    if (!sessionId || !messageId) return []
+    const results = await this.replyResults({ sessionId, messageId })
+    return results.map(item => this.replyEntry(sessionId, item))
+  },
+
+  async replyAttachments(sessionId, messageId) {
+    const items = await this.replyResults({ sessionId, messageId })
+    return items.map(r => this.lookupResult(r.resultId)).filter(Boolean)
   },
 
   async sendAssistantMessage({ channelId, sessionId, messageId, title, withResults = true }) {
     const text = await this.assistantMessageText(sessionId, messageId)
-    const resultIds = withResults ? (await this.turnResultIds(sessionId, messageId)).filter(id => this.lookupResult(id)).slice(-6) : []
+    const resultIds = withResults ? (await this.replyAttachments(sessionId, messageId)).slice(-10).map(r => r.resultId) : []
     const firstLine = text.split('\n').map(l => l.replace(/^#+\s*|\*\*/g, '').trim()).find(Boolean) ?? '数据问答'
     return this.sendToChannel({ channelId, title: title || firstLine.slice(0, 60), text, resultIds, source: 'ui', sessionId })
   },
 
   async previewAssistantMessage({ sessionId, messageId }) {
     const text = await this.assistantMessageText(sessionId, messageId)
-    const resultIds = (await this.turnResultIds(sessionId, messageId)).filter(id => this.lookupResult(id)).slice(-6)
-    return { text, resultIds, titles: resultIds.map(id => this.lookupResult(id)?.title ?? '') }
+    const results = await this.replyAttachments(sessionId, messageId)
+    const attached = results.slice(-10)
+    return { text, resultIds: attached.map(r => r.resultId), titles: attached.map(r => r.title ?? ''),
+      entries: attached.map(r => this.replyEntry(sessionId, r)), total: results.length }
   },
 
   /** Send the current dashboard (with saved global filters) to a channel. */

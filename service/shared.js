@@ -377,9 +377,9 @@ export class Records {
     return this.store ? this.store.getRecord(kind, id) : (this.mem.get(kind) ?? []).find(x => x.id === id)
   }
 
-  list(kind, { ref, status, limit = 100, since, filter } = {}) {
-    if (this.store) return this.store.listRecords(kind, { ref: ref === undefined || ref === null || ref === '' ? undefined : String(ref), status, limit, since, filter })
-    return (this.mem.get(kind) ?? []).filter(r => (!ref || String(r[RECORD_REF[kind]]) === String(ref)) && (!status || r.status === status) && (!since || (r.at ?? 0) >= since) && (!filter || filter(r))).slice(0, limit)
+  list(kind, { ref, status, limit = 100, since, sessionId, filter } = {}) {
+    if (this.store) return this.store.listRecords(kind, { ref: ref === undefined || ref === null || ref === '' ? undefined : String(ref), status, limit, since, sessionId, filter })
+    return (this.mem.get(kind) ?? []).filter(r => (!sessionId || r.sessionId === sessionId) && (!ref || String(r[RECORD_REF[kind]]) === String(ref)) && (!status || r.status === status) && (!since || (r.at ?? 0) >= since) && (!filter || filter(r))).slice(0, limit)
   }
 
   count(kind, opts = {}) {

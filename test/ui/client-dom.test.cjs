@@ -123,10 +123,10 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
   const root = createRoot(rootEl)
   await act(async () => { root.render(React.createElement(regs['main:nl2sql'])) }); await settle(50)
 
-  await test('page shell: five tabs + 管理 with section nav', async () => {
+  await test('page shell: results beside Ask + 管理 with section nav', async () => {
     assert.equal(typeof regs['main:nl2sql'], 'function')
     const tabs = [...document.querySelectorAll('.n2s-tabs [role=tab]')].map((b) => b.textContent.trim())
-    assert.deepEqual(tabs, ['问答', '看板', '表结构', '业务知识', '历史', '管理'])
+    assert.deepEqual(tabs, ['问答', '查询结果', '看板', '表结构', '业务知识', '历史', '管理'])
     await clickEl(document.getElementById('n2s-tab-admin'))
     const nav = [...document.querySelectorAll('.n2s-adminnav-item')].map((b) => b.textContent.replace(/\d+$/, '').trim())
     // Core sections first, 设置 last; feature sections (extend.adminSections) sit in between.
@@ -301,6 +301,75 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     assert.ok(!modal(), 'dialog closed after save')
   })
 
+  await test('results workspace: browse snapshots, filter logs and JSON, avoid implicit reruns', async () => {
+    const before = rpcCalls.filter(c => c.method === 'runQuery').length
+    const saved = { listHistory: responses.listHistory, getResult: responses.getResult }
+    const logs = { ...result, resultId: 'r2', title: '回调日志', columns: ['event_time', 'message', 'updated_at'].map(name => ({ name })), rows: [['2026-01-01 12:00:00', 'alpha', null], ['2026-01-01 12:00:01', 'beta', '12345678901234567890']], chart: { type: 'table' } }
+    responses.listHistory = [logs, result, { ...result, resultId: 'gone', title: '过期' }].map(r => ({ ...saved.listHistory[0], title: r.title, resultId: r.resultId, fields: r.columns.map(c => c.name), rows: r.rowCount }))
+    responses.getResult = p => p.resultId === 'gone' ? null : p.resultId === 'r2' ? logs : result
+    try {
+      await openTab('查询结果')
+      const work = document.querySelector('.n2s-work')
+      assert.equal(work.querySelectorAll('.n2s-wr-row').length, 2)
+      await clickEl(work.querySelector('.n2s-wr-toggle'))
+      assert.match(work.querySelector('dl').textContent, /2026-01-01 12:00:00/)
+      await setValue(work.querySelector('.n2s-work-find input'), 'beta')
+      assert.equal(work.querySelectorAll('.n2s-wr-row').length, 1)
+      await click('JSON', work)
+      assert.equal(JSON.parse(work.querySelector('pre').textContent)[0].updated_at, '12345678901234567890')
+      await click('原始表格', work)
+      assert.equal(work.querySelectorAll('tbody tr').length, 1)
+      await clickEl(work.querySelector('[aria-label="下一组结果"]'))
+      assert.equal(work.querySelectorAll('tbody tr').length, 2)
+      await clickEl(work.querySelector('[aria-label="下一组结果"]'))
+      assert.match(work.textContent, /缓存已过期/)
+      await setValue(work.querySelector('aside input'), 'event_time'); await settle()
+      assert.equal(work.querySelectorAll('.n2s-work-list button').length, 1)
+      assert.equal(rpcCalls.filter(c => c.method === 'runQuery').length, before)
+      await setValue(work.querySelector('aside input'), '')
+      await clickEl(work.querySelector('[aria-label="下一组结果"]'))
+      responses.listHistory = [{ ...responses.listHistory[0], resultId: 'new', title: '新查询' }, ...responses.listHistory]
+      await clickEl(work.querySelector('[aria-label="刷新结果列表"]'))
+      assert.equal(work.querySelector('[aria-current=true] b').textContent, 'T')
+    } finally { Object.assign(responses, saved) }
+  })
+
+  await test('workspace chart controls: auto choice, change dimensions, measures and views locally', async () => {
+    const saved = { listHistory: responses.listHistory, getResult: responses.getResult }
+    const start = rpcCalls.length
+    responses.listHistory = [{ ...saved.listHistory[0], resultId: 'r-chart' }]
+    responses.getResult = { ...result, resultId: 'r-chart', createdAt: Date.now(), chart: { type: 'table' },
+      columns: [{ name: 'day', kind: 'time' }, { name: 'token', kind: 'text' }, { name: 'n', kind: 'number' }, { name: 'amount_u', kind: 'number' }],
+      rows: [['2026-01-01', 'A', 4, 500], ['2026-01-02', 'B', 5, 600]] }
+    try {
+      await openTab('问答'); await openTab('查询结果')
+      const work = document.querySelector('.n2s-work')
+      assert.equal(work.querySelector('.n2s-work-elapsed').textContent, '3 ms')
+      assert.ok(work.querySelector('time'))
+      await click('图表', work)
+      const picker = label => work.querySelector(`select[aria-label="${label}"]`)
+      const choose = async (label, value) => act(async () => {
+        const field = picker(label); field.value = value; field.dispatchEvent(new window.Event('change', { bubbles: true }))
+      })
+      assert.equal(picker('图表类型').selectedOptions[0].textContent, '自动 · 柱状')
+      await choose('图表类型', 'line'); await choose('指标', 'amount_u')
+      assert.equal(picker('图表类型').value, 'line')
+      await choose('图表类型', 'scatter'); await choose('横轴', 'amount_u')
+      assert.equal(picker('纵轴').value, 'n')
+      await choose('图表类型', 'bar')
+      assert.equal(picker('图表类型').value, 'bar')
+      assert.equal(picker('指标').value, 'amount_u')
+      await choose('维度', 'token'); await choose('图表类型', 'pie')
+      assert.equal(picker('图表类型').value, 'pie')
+      await click('原始表格', work); await click('图表', work)
+      assert.equal(picker('维度').value, 'token')
+      assert.equal(picker('指标').value, 'amount_u')
+      assert.equal(picker('图表类型').value, 'pie')
+      assert.ok(!rpcCalls.slice(start).some(c => c.method === 'runQuery'))
+      assert.deepEqual(missingKeys(), [])
+    } finally { Object.assign(responses, saved) }
+  })
+
   await test('历史: row expands; single entry can be deleted', async () => {
     await openTab('历史')
     await clickEl(document.querySelector('.n2s-hist-main'))
@@ -341,7 +410,7 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
   })
 
   await test('数据源: SLS endpoint, protected keys, optional discovery and manual values', async () => {
-    responses.listSlsResources = p => p.database ? ['web-access'] : ['demo-project']
+    responses.listSlsResources = p => p.database ? ['web-access'] : ['alpha', 'demo-project']
     await openAdmin('数据源')
     await click('+ 新建数据源')
     await click('阿里云 SLS')
@@ -353,18 +422,39 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     await setValue(secrets[1], 'demo-secret')
     const project = document.getElementById('n2s-sls-database')
     const logstore = document.getElementById('n2s-sls-logstore')
-    await click('加载列表', project.parentElement)
-    assert.equal(project.list.options[0].value, 'demo-project')
-    await setValue(project, 'demo-project')
-    await click('加载列表', logstore.parentElement)
-    assert.equal(logstore.list.options[0].value, 'web-access')
-    await setValue(logstore, 'web-access')
+    assert.match(logstore.placeholder, /先填写 Project/)
+    assert.ok(logstore.parentElement.querySelector('button[aria-haspopup=listbox]').disabled)
+    const options = () => [...document.querySelectorAll('.n2s-form [role=option]')]
+    const key = async (el, key) => act(async () => { el.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true })) })
+    await clickEl(project)
+    assert.equal(project.getAttribute('aria-expanded'), 'true')
+    assert.deepEqual(options().map(o => o.textContent), ['alpha', 'demo-project'])
+    await setValue(project, 'demo')
+    await clickEl(project.parentElement.querySelector('button[title*="刷新"]'))
+    assert.equal(options().length, 1)
+    await clickEl(options()[0])
+    assert.equal(project.value, 'demo-project')
+    assert.equal(rpcCalls.filter(r => r.method === 'listSlsResources').at(-1).payload.database, 'demo-project')
+    assert.equal(logstore.getAttribute('aria-expanded'), 'true')
+    await key(logstore, 'ArrowDown'); await key(logstore, 'Enter')
+    assert.equal(logstore.value, 'web-access')
+    assert.equal(logstore.getAttribute('aria-expanded'), 'false')
     await click('测试连接')
     const p = rpcCalls.filter(r => r.method === 'testConnection').at(-1).payload
     assert.deepEqual([p.type, p.port, p.ssl, p.ssh.enabled, p.database, p.logstore, p.lookbackMinutes], ['sls', 443, true, false, 'demo-project', 'web-access', 60])
     assert.deepEqual([p.accessKeyId, p.accessKeySecret], ['demo-id', 'demo-secret'])
     await setValue(project, 'other-project')
     assert.equal(logstore.value, '')
+    responses.listSlsResources = () => []
+    await clickEl(logstore.parentElement.querySelector('button[aria-haspopup=listbox]'))
+    assert.match(text(), /暂无可选项/)
+    responses.listSlsResources = () => ['new-store']
+    await clickEl(logstore.parentElement.querySelector('button[title*="刷新"]'))
+    assert.deepEqual(options().map(o => o.textContent), ['new-store'])
+    await key(logstore, 'Escape')
+    assert.equal(logstore.getAttribute('aria-expanded'), 'false')
+    await setValue(logstore, 'manual-store')
+    assert.equal(logstore.value, 'manual-store')
     await click('MySQL')
     await click('测试连接')
     assert.doesNotMatch(JSON.stringify(rpcCalls.at(-1)), /demo-id|demo-secret/)
@@ -438,8 +528,26 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
   await test('tool views: nl2sql_query and nl2sql_overview results', async () => {
     const tv = document.body.appendChild(document.createElement('div'))
     await act(async () => { createRoot(tv).render(React.createElement(regs['tool.call.toolview:nl2sql_query'], { phase: 'result', block: { isError: false, meta: { resultId: 'r1' }, call: { argsRaw: '{"title":"x"}' } } })) }); await settle()
-    assert.match(tv.textContent, /^T2 行·本地/)
-    assert.doesNotMatch(tv.textContent, /3 ms/)
+    assert.match(tv.textContent, /查询完成T2 行3 ms查看结果/)
+    assert.equal(tv.querySelector('.n2s-result'), null)
+    const sends = () => rpcCalls.filter(c => c.method === 'sendToChannel').length
+    const before = sends()
+    await click('推送飞书', tv)
+    assert.equal(document.querySelector('#n2s-send-channel').value, 'ch1')
+    assert.match(document.querySelector('.n2s-share-review').textContent, /本地 · T/)
+    await click('取消', document.querySelector('.n2s-send-dialog'))
+    await clickEl(tv.querySelector('.n2s-summary-open'))
+    assert.deepEqual([...document.querySelectorAll('.n2s-work-modal tbody tr:first-child td')].map(c => c.textContent), result.rows[0].map(String))
+    await click('推送飞书', document.querySelector('.n2s-work-modal'))
+    assert.match(document.querySelector('.n2s-send-dialog').textContent, /附带 1 个查询结果/)
+    await act(async () => { document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    assert.ok(!document.querySelector('.n2s-send-dialog'))
+    assert.equal(sends(), before, 'opening or cancelling does not send')
+    await clickEl(document.querySelector('.n2s-work-modal [aria-haspopup=menu]'))
+    await act(async () => { document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    assert.ok(!document.querySelector('.n2s-menu'))
+    await clickEl(document.querySelector('.n2s-work-modal [aria-label="关闭"]'))
+    await clickEl(tv.querySelector('[aria-label="展开查询卡片"]'))
     assert.equal(tv.querySelectorAll('.n2s-result-foot button').length, 2)
     await clickEl(tv.querySelector('.n2s-result-foot button'))
     assert.match(tv.textContent, /3 ms/)
@@ -450,14 +558,233 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     assert.match(ov.textContent, /boom/)
   })
 
+  await test('chat: compact preview, scoped workspace and stable pages across views', async () => {
+    const saved = { listHistory: responses.listHistory, getResult: responses.getResult }
+    const rows = Array.from({ length: 51 }, (_, i) => [1700000000 + i, 'INFO', `item-${i}`])
+    responses.getResult = { ...result, rowCount: rows.length, rows, columns: ['__time__', 'level', 'message'].map(name => ({ name })), chart: { type: 'table' } }
+    responses.listHistory = ['current', 'other'].map((sessionId, i) => ({ ...saved.listHistory[0], resultId: `r${i + 1}`, sessionId }))
+    const tv = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(tv)
+    try {
+      await act(async () => { root.render(React.createElement(regs['tool.call.toolview:nl2sql_query'], { phase: 'result', sessionId: 'current', block: { meta: { resultId: 'r1' }, call: { argsRaw: '{}' } } })) }); await settle()
+      assert.equal(tv.querySelectorAll('tbody tr').length, 0)
+      assert.match(tv.textContent, /51 行/)
+      await clickEl(tv.querySelector('.n2s-summary-open'))
+      const box = document.querySelector('.n2s-work-modal')
+      assert.equal(box.querySelectorAll('.n2s-work-list button').length, 1)
+      await click('下一页', box)
+      assert.equal(box.querySelector('.n2s-wr-preview').textContent, 'item-50')
+      await click('JSON', box)
+      assert.equal(JSON.parse(box.querySelector('pre').textContent)[0].message, 'item-50')
+      await click('原始表格', box)
+      assert.equal(box.querySelector('tbody td:last-child').textContent, 'item-50')
+      await click('全部结果', box)
+      assert.equal(box.querySelectorAll('.n2s-work-list button').length, 2)
+    } finally { await act(async () => root.unmount()); tv.remove(); Object.assign(responses, saved) }
+  })
+
+  await test('composer: query count follows session, opens results, updates without fetching rows', async () => {
+    const saved = responses.listHistory
+    responses.listHistory = [{ ...saved[0], resultId: 'r-other', sessionId: 'other' }]
+    const el = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(el)
+    const button = () => el.querySelector('.n2s-composer-results')
+    const mount = async (sessionId, resultId) => {
+      await act(async () => { root.render(React.createElement(React.Fragment, null,
+        React.createElement(regs['conversation.input.left:nl2sql-datasource'], { sessionId }),
+        resultId && React.createElement(regs['tool.call.toolview:nl2sql_query'], { phase: 'result', sessionId, block: { meta: { resultId, rowCount: 2, elapsedMs: 3, title: 'T' } } }))) })
+      await settle(120)
+    }
+    try {
+      const start = rpcCalls.length
+      await mount('work-a')
+      assert.ok(button().disabled)
+      responses.listHistory = [{ ...saved[0], resultId: 'r1', sessionId: 'work-a' }, ...responses.listHistory]
+      await mount('work-a', 'r1')
+      assert.equal(button().textContent, '查询结果1')
+      assert.ok(!rpcCalls.slice(start).some(c => c.method === 'getResult'))
+      await clickEl(button())
+      assert.equal(document.querySelectorAll('.n2s-work-modal .n2s-work-list button').length, 1)
+      responses.listHistory = [{ ...saved[0], resultId: 'r2', sessionId: 'work-a' }, ...responses.listHistory]
+      await mount('work-a', 'r2')
+      assert.equal(button().textContent, '查询结果2')
+      assert.equal(document.querySelectorAll('.n2s-work-modal .n2s-work-list button').length, 2)
+      await mount('work-b')
+      assert.ok(!document.querySelector('.n2s-work-modal'))
+      assert.ok(button().disabled)
+      await mount('work-a', 'r1')
+      await clickEl(el.querySelector('.n2s-summary-open'))
+      assert.equal(document.querySelector('.n2s-work-modal [aria-current=true] span').textContent, '2')
+    } finally { await act(async () => root.unmount()); el.remove(); responses.listHistory = saved }
+  })
+
+  await test('workspace: review a batch, cap at 10, send only checked IDs to the selected Lark channel', async () => {
+    const saved = responses.listHistory
+    responses.listHistory = Array.from({ length: 11 }, (_, i) => ({ ...saved[0], resultId: `batch-${i}`, title: `测试组${i}` }))
+    try {
+      await openTab('查询结果')
+      const work = document.querySelector('.n2s-work')
+      await click('批量推送', work)
+      const boxes = work.querySelectorAll('.n2s-work-item input')
+      const share = work.querySelector('.n2s-batch .n2s-share')
+      assert.ok(share.disabled)
+      for (const box of [...boxes].slice(0, 10)) await clickEl(box, 1)
+      assert.ok(boxes[10].disabled)
+      for (const box of [...boxes].slice(1, 9)) await clickEl(box, 1)
+      await setValue(work.querySelector('aside input[type=search]'), '测试组9')
+      assert.match(work.textContent, /包含 1 组未在搜索中显示的已选结果/)
+      await clickEl(share)
+      const dialog = document.querySelector('.n2s-send-dialog')
+      assert.deepEqual([...dialog.querySelectorAll('.n2s-share-review li')].map(el => el.textContent), ['本地 · 测试组0', '本地 · 测试组9'])
+      const channel = dialog.querySelector('select')
+      await act(async () => { channel.value = 'ch2'; channel.dispatchEvent(new window.Event('change', { bubbles: true })) })
+      await setValue(dialog.querySelector('textarea'), '合并摘要')
+      await clickEl(dialog.querySelector('input[type=checkbox]'))
+      await click('发送', dialog)
+      const payload = rpcCalls.filter(c => c.method === 'sendToChannel').at(-1).payload
+      assert.deepEqual(payload.resultIds, ['batch-0', 'batch-9'])
+      assert.equal(payload.text, '合并摘要')
+      assert.equal(payload.channelId, 'ch2')
+      assert.equal(payload.includeSql, true)
+      assert.ok(dialog.querySelector('button.primary').disabled)
+      await click('关闭', dialog)
+      assert.equal(work.querySelectorAll('.n2s-work-item input').length, 0)
+    } finally { responses.listHistory = saved; await openTab('问答') }
+  })
+
+  await test('reply actions: independent counts, scoped modal, no fallback to session history', async () => {
+    const host = document.body.appendChild(document.createElement('div'))
+    const r = createRoot(host)
+    const action = regs['conversation.chat.assistant-actions:nl2sql-send']
+    responses.replyResultCounts = { first: 2, next: 1, empty: 0 }
+    responses.listReplyResults = ({ sessionId, messageId }) => (messageId === 'first' ? ['A', 'B'] : ['C']).map(title => ({ sessionId, title, resultId: title, rows: 2, datasourceId: 'd1' }))
+    const start = rpcCalls.length
+    try {
+      await act(async () => { r.render(['first', 'next', 'empty'].map(messageId => React.createElement(action, { key: messageId, messageId, sessionId: 'reply-test' }))) }); await settle(60)
+      const buttons = host.querySelectorAll('.n2s-reply-results')
+      assert.deepEqual([...buttons].map(b => b.textContent), ['查询结果2', '查询结果1'])
+      assert.equal(host.querySelectorAll('.n2s-reply-send').length, 3)
+      assert.ok(buttons[0].nextElementSibling.matches('.n2s-reply-send'))
+      for (const [i, titles] of [['A', 'B'], ['C']].entries()) {
+        await clickEl(buttons[i])
+        const modal = document.querySelector('.n2s-work-modal')
+        assert.deepEqual([...modal.querySelectorAll('.n2s-work-item b')].map(b => b.textContent), titles)
+        assert.doesNotMatch(modal.textContent, /全部结果|本次会话/)
+        await clickEl(modal.querySelector('[aria-label="关闭"]'))
+      }
+      assert.ok(!rpcCalls.slice(start).some(c => c.method === 'listHistory'))
+      assert.equal(rpcCalls.slice(start).filter(c => c.method === 'replyResultCounts').length, 1)
+    } finally { await act(async () => r.unmount()); host.remove(); delete responses.replyResultCounts; delete responses.listReplyResults }
+  })
+
+  await test('reply badge ids load the first row and next result without waiting for list metadata', async () => {
+    const host = document.body.appendChild(document.createElement('div'))
+    const r = createRoot(host)
+    const saved = responses.getResult
+    const start = rpcCalls.length
+    responses.replyResultCounts = { m: ['a', 'b'] }
+    responses.listReplyResults = []
+    delays.listReplyResults = 250
+    responses.getResult = ({ resultId }) => ({ ...result, resultId, rows: [[`row-${resultId}`, 1]] })
+    try {
+      await act(async () => r.render(React.createElement(regs['conversation.chat.assistant-actions:nl2sql-send'], { sessionId: 'slow', messageId: 'm' }))); await settle(40)
+      await clickEl(host.querySelector('.n2s-reply-results'))
+      const modal = document.querySelector('.n2s-work-modal')
+      assert.equal(modal.querySelector('tbody td')?.textContent, 'row-a')
+      assert.equal(modal.querySelector('.n2s-work-title').textContent, 'T')
+      assert.ok(!rpcCalls.slice(start).some(c => c.method === 'previewAssistantMessage'))
+      await clickEl(modal.querySelector('[aria-label="下一组结果"]'))
+      await settle(260)
+      assert.equal(modal.querySelector('tbody td')?.textContent, 'row-b')
+      assert.deepEqual(rpcCalls.slice(start).filter(c => c.method === 'getResult').map(c => c.payload.resultId), ['a', 'b'])
+      assert.equal(rpcCalls.slice(start).filter(c => c.method === 'previewAssistantMessage').length, 1)
+      assert.ok(!rpcCalls.slice(start).some(c => ['listHistory', 'runQuery', 'sendToChannel'].includes(c.method)))
+    } finally {
+      delete delays.listReplyResults; delete responses.replyResultCounts; delete responses.listReplyResults; responses.getResult = saved
+      await act(async () => r.unmount()); host.remove()
+    }
+  })
+
+  await test('six reply results keep their own names even without the list endpoint', async () => {
+    const host = document.body.appendChild(document.createElement('div'))
+    const r = createRoot(host)
+    const saved = { getResult: responses.getResult, previewAssistantMessage: responses.previewAssistantMessage }
+    const resultIds = ['a', 'b', 'c', 'd', 'e', 'f']
+    const titles = ['每日入金', '提现笔数', '币种分布', '网络分布', '订单明细', '回调日志']
+    responses.replyResultCounts = { six: resultIds }
+    responses.listReplyResults = [{ resultId: 'b', title: '  ', fields: [] }]
+    responses.previewAssistantMessage = { resultIds: [...resultIds].reverse(), titles: [...titles].reverse(),
+      entries: resultIds.map(resultId => ({ resultId, datasourceName: '本地', rows: resultId === 'b' ? 0 : 2 })) }
+    responses.getResult = ({ resultId }) => ({ ...result, resultId, title: titles[resultIds.indexOf(resultId)] })
+    try {
+      await act(async () => r.render(React.createElement(regs['conversation.chat.assistant-actions:nl2sql-send'], { sessionId: 'labels', messageId: 'six' }))); await settle(40)
+      await clickEl(host.querySelector('.n2s-reply-results'))
+      const modal = document.querySelector('.n2s-work-modal')
+      assert.deepEqual([...modal.querySelectorAll('.n2s-work-item b')].map(b => b.textContent), titles)
+      assert.match(modal.querySelector('.n2s-work-item small').textContent, /本地 · 2 行/)
+      assert.equal(modal.querySelectorAll('.n2s-work-item small')[1].textContent, '本地 · 0 行')
+      await clickEl(modal.querySelector('[aria-label="下一组结果"]'))
+      assert.equal(modal.querySelector('.n2s-work-title').textContent, titles[1])
+      await setValue(modal.querySelector('aside input'), '日志')
+      assert.equal(modal.querySelectorAll('.n2s-work-item').length, 1)
+    } finally {
+      delete responses.replyResultCounts; delete responses.listReplyResults; Object.assign(responses, saved)
+      await act(async () => r.unmount()); host.remove()
+    }
+  })
+
+  await test('reply skips expired first snapshot and refresh retries the same id', async () => {
+    const host = document.body.appendChild(document.createElement('div'))
+    const r = createRoot(host)
+    const saved = responses.getResult
+    responses.replyResultCounts = { m: ['old', 'r1'] }
+    responses.listReplyResults = [{ resultId: 'old' }, { resultId: 'r1' }]
+    responses.getResult = p => p.resultId === 'old' ? null : result
+    try {
+      await act(async () => r.render(React.createElement(regs['conversation.chat.assistant-actions:nl2sql-send'], { sessionId: 'expiry', messageId: 'm' }))); await settle(40)
+      await clickEl(host.querySelector('.n2s-reply-results'))
+      const modal = document.querySelector('.n2s-work-modal')
+      assert.equal(modal.querySelector('tbody td')?.textContent, '2026-01-01')
+      await clickEl(modal.querySelector('[aria-label="上一组结果"]'))
+      assert.match(modal.textContent, /原始结果已过期/)
+      responses.getResult = { ...result, resultId: 'old', rows: [['restored', 1]] }
+      await clickEl(modal.querySelector('[aria-label="刷新结果列表"]'))
+      assert.equal(modal.querySelector('tbody td')?.textContent, 'restored')
+    } finally {
+      delete responses.replyResultCounts; delete responses.listReplyResults; responses.getResult = saved
+      await act(async () => r.unmount()); host.remove()
+    }
+  })
+
+  await test('reply action loads actual rows even when only the original preview RPC is available', async () => {
+    const host = document.body.appendChild(document.createElement('div'))
+    const r = createRoot(host)
+    const unavailable = () => { throw Object.assign(new Error('unknown method'), { code: 'nl2sql/unknown-method' }) }
+    responses.replyResultCounts = responses.listReplyResults = unavailable
+    const start = rpcCalls.length
+    try {
+      await act(async () => r.render(React.createElement(regs['conversation.chat.assistant-actions:nl2sql-send'], { sessionId: 'mixed', messageId: 'older' }))); await settle(60)
+      await clickEl(host.querySelector('.n2s-reply-results'))
+      const modal = document.querySelector('.n2s-work-modal')
+      assert.ok(modal, 'click opens a result viewer even if the badge request failed')
+      assert.equal(modal.querySelector('tbody td')?.textContent, '2026-01-01')
+      assert.ok(!rpcCalls.slice(start).some(c => ['listHistory', 'runQuery', 'sendToChannel'].includes(c.method)))
+    } finally {
+      delete responses.replyResultCounts; delete responses.listReplyResults
+      await act(async () => r.unmount()); host.remove()
+    }
+  })
+
   await test('assistant reply action: markdown dialog, preview, snippet, send', async () => {
     const ra = document.body.appendChild(document.createElement('div'))
     await act(async () => { createRoot(ra).render(React.createElement(regs['conversation.chat.assistant-actions:nl2sql-send'], { messageId: 'm1', sessionId: 's1' })) }); await settle(40)
+    assert.equal(ra.querySelector('.n2s-reply-send').textContent, '推送飞书')
     await clickEl(ra.querySelector('.n2s-reply-send'), 60)
     const modal = document.querySelector('.n2s-modal')
     assert.ok(modal)
     assert.match(modal.querySelector('textarea')?.value ?? '', /昨日概况/)
     assert.equal(modal.querySelector('input')?.value, '昨日概况')
+    assert.equal(modal.querySelectorAll('.n2s-share-review li').length, 1)
     await clickEl([...modal.querySelectorAll('button')].find((b) => b.textContent === '预览'), 20)
     assert.ok(modal.querySelector('.n2s-md strong'))
     assert.ok(modal.querySelector('.n2s-md table'))
@@ -839,6 +1166,7 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     const el = document.body.appendChild(document.createElement('div'))
     const r = createRoot(el)
     await act(async () => { r.render(React.createElement(regs['tool.call.toolview:nl2sql_query'], { phase: 'result', block: { isError: false, meta: { resultId: 'r1' }, call: { argsRaw: '{}' } } })) }); await settle(40)
+    await clickEl(el.querySelector('[aria-label="展开查询卡片"]'))
     assert.deepEqual([...el.querySelectorAll('.n2s-kpi .v')].map((x) => x.textContent), ['—', '1.00亿', '99,999'])
     await act(async () => { r.unmount() }); el.remove()
     responses.getResult = saved
@@ -850,6 +1178,7 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     const r = createRoot(el)
     delays.pinWidget = 150
     await act(async () => { r.render(React.createElement(regs['tool.call.toolview:nl2sql_query'], { phase: 'result', block: { isError: false, meta: { resultId: 'r1' }, call: { argsRaw: '{}' } } })) }); await settle(40)
+    await clickEl(el.querySelector('[aria-label="展开查询卡片"]'))
     const before = rpcCalls.filter((c) => c.method === 'pinWidget').length
     assert.equal(el.querySelector('button[aria-label="固定到看板"]'), null)
     await clickEl(el.querySelector('button[aria-label="更多操作"]'))

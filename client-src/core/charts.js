@@ -41,7 +41,7 @@
       const xi = colIndex(chart.x)
       const ys = (chart.y ?? []).map(colIndex).filter(i => i >= 0)
       const si = chart.series ? colIndex(chart.series) : -1
-      const num = (v) => (v === null || v === undefined || v === '' ? null : Number(v))
+      const num = (v) => (v == null || !String(v).trim() || !Number.isFinite(Number(v)) ? null : Number(v))
       const base = {
         color: palette,
         backgroundColor: 'transparent',
@@ -67,8 +67,9 @@
         return {
           ...base,
           tooltip: { ...base.tooltip, trigger: 'item' },
-          xAxis: { type: 'value', name: chart.x, nameTextStyle: { color: label }, ...axisCommon },
-          yAxis: { type: 'value', name: result.columns[ys[0]]?.name, nameTextStyle: { color: label }, ...axisCommon },
+          grid: { ...base.grid, left: 12, bottom: 32, right: 20 },
+          xAxis: { type: 'value', name: chart.x, nameLocation: 'middle', nameGap: 28, nameTextStyle: { color: label }, ...axisCommon },
+          yAxis: { type: 'value', name: result.columns[ys[0]]?.name, nameTextStyle: { color: label, align: 'left' }, ...axisCommon },
           series: [{ type: 'scatter', symbolSize: 7, data: result.rows.map(r => [num(r[xi]), num(r[ys[0]])]) }],
         }
       }
@@ -90,7 +91,7 @@
         series = ys.map(i => ({ name: result.columns[i].name, type: seriesType, data: result.rows.map(r => num(r[i])) }))
       }
       for (const s of series) {
-        if (seriesType === 'line') { s.smooth = 0.3; s.symbol = 'circle'; s.symbolSize = 5; s.showSymbol = false; s.lineStyle = { width: 2 }; s.connectNulls = true; s.emphasis = { focus: 'series' } }
+        if (seriesType === 'line') { s.smooth = false; s.symbol = 'circle'; s.symbolSize = 6; s.showSymbol = categories.length <= 20; s.lineStyle = { width: 2 }; s.connectNulls = false; s.emphasis = { focus: 'series' } }
         if (chart.type === 'area' || (chart.type === 'line' && series.length === 1)) s.areaStyle = { opacity: chart.type === 'area' ? 0.18 : 0.08 }
         if (chart.type === 'stacked') s.stack = 'total'
         if (seriesType === 'bar') { s.barMaxWidth = 24; s.itemStyle = { borderRadius: horizontal ? [0, 4, 4, 0] : chart.type === 'stacked' ? 0 : [4, 4, 0, 0] } }
@@ -99,19 +100,26 @@
       const valAxis = { type: 'value', ...axisCommon, axisLabel: { color: label, fontSize: 11, formatter: (v) => formatNumber(v) } }
       // Second axis when series magnitudes differ by more than 10x.
       let dual = false
-      if (!horizontal && chart.type !== 'stacked' && series.length >= 2 && series.length <= 4) {
+      if (si < 0 && !horizontal && chart.type !== 'stacked' && series.length >= 2 && series.length <= 4) {
         const peak = series.map(x => Math.max(0, ...x.data.filter(v => Number.isFinite(v)).map(Math.abs)))
         const top = Math.max(...peak)
         const small = peak.map(p => p > 0 && top / p > 10)
         if (top > 0 && small.some(Boolean) && !small.every(Boolean)) { series.forEach((x, i) => { if (small[i]) x.yAxisIndex = 1 }); dual = true }
       }
+      if (horizontal) Object.assign(catAxis.axisLabel, { width: Math.min(150, (el.clientWidth || 500) * 0.3), overflow: 'truncate' })
+      const axisFor = side => {
+        const group = series.filter(s => (s.yAxisIndex || 0) === side)
+        const color = palette[series.indexOf(group[0])]
+        return { ...valAxis, name: group.map(s => s.name).join(' / '), nameTextStyle: { color, align: side ? 'right' : 'left', width: 160, overflow: 'truncate' },
+          axisLabel: { ...valAxis.axisLabel, color }, splitLine: side ? { show: false } : valAxis.splitLine }
+      }
       return {
         ...base,
         legend: { ...base.legend, show: series.length > 1 },
-        grid: { ...base.grid, top: series.length > 1 ? 36 : 16 },
+        grid: { ...base.grid, top: dual ? 60 : series.length > 1 ? 36 : 16 },
         xAxis: horizontal ? valAxis : catAxis,
-        yAxis: horizontal ? { ...catAxis, inverse: true } : dual ? [valAxis, { ...valAxis, splitLine: { show: false } }] : valAxis,
-        dataZoom: categories.length > 60 && !horizontal ? [{ type: 'inside' }] : undefined,
+        yAxis: horizontal ? { ...catAxis, inverse: true } : dual ? [axisFor(0), axisFor(1)] : valAxis,
+        dataZoom: horizontal && categories.length > 15 ? [{ type: 'inside', yAxisIndex: 0, startValue: 0, endValue: 14 }, { type: 'slider', yAxisIndex: 0, right: 0, width: 10, showDetail: false }] : categories.length > 60 && !horizontal ? [{ type: 'inside' }] : undefined,
         series,
       }
     }
@@ -171,13 +179,13 @@
         mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] })
         return () => mo.disconnect()
       }, [ready, result, chart])
-      return h('div', { style: { position: 'relative' } },
+      return h('div', { className: 'n2s-plot-canvas', style: { position: 'relative' } },
         error && h('div', { className: 'n2s-notice err' }, error),
         h('div', { ref, className: 'n2s-chart', role: 'img', 'aria-label': result.title || t('chart.label') }),
         !ready && !error && h('div', { className: 'n2s-skel', style: { position: 'absolute', inset: 0 }, 'aria-label': t('chart.loading') }))
     }
 
-    function DataTable({ result, max = 200 }) {
+    function DataTable({ result, max = 200, raw = false }) {
       const rows = result.rows.slice(0, max)
       return h('div', { className: 'n2s-table-wrap' },
         h('table', { className: 'n2s-table' },
@@ -186,7 +194,7 @@
             const kind = result.columns[ci]?.kind
             return v === null
               ? h('td', { key: ci, className: 'null' }, 'NULL')
-              : h('td', { key: ci, className: kind === 'number' ? 'num' : undefined, title: String(v) }, kind === 'number' ? formatNumber(v) : String(v))
+              : h('td', { key: ci, className: kind === 'number' ? 'num' : undefined, title: String(v) }, kind === 'number' && !raw ? formatNumber(v) : String(v))
           }))))))
     }
 
@@ -277,7 +285,7 @@
       const rerun = async (confirmScan) => {
         setRunning(true); setEditError(null)
         try {
-          const next = await call('runQuery', { sql: editing, datasourceId: result.datasourceId, title: result.title, confirmScan })
+          const next = await call('runQuery', { sql: editing, datasourceId: result.datasourceId, sessionId: onFeedback?.sessionId, title: result.title, confirmScan })
           setResult(next); setEditing(null)
         } catch (e) {
           if (e.code === 'nl2sql/scan-guard' && await confirmDialog({ title: t('sql.confirmScan'), message: e.message })) return rerun(true)
@@ -340,6 +348,7 @@
             result.datasourceName && h(React.Fragment, null, h('span', { className: 'sep' }, '·'), h('span', { className: 'n2s-ellipsis', style: { maxWidth: 160 } }, result.datasourceName))),
           flags,
           h('span', { className: 'n2s-grow' }),
+          result.resultId && h(ResultLauncher, { t, result, sessionId: onFeedback?.sessionId }),
           chartPicker),
         body,
         ...extend.resultPanels.map((C, k) => h(C, { key: `rp${k}`, t, result })),
@@ -375,4 +384,3 @@
         drill && h(DrillPanel, { t, result, drill, onClose: () => setDrill(null), onChange: setDrill }),
         showTable && h(DataTable, { result }))
     }
-

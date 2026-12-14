@@ -18,6 +18,8 @@
         err.code = result.error.code
         throw err
       }
+      if (['runQuery', 'deleteHistory', 'clearHistory'].includes(method)) {
+        for (const listener of resultListeners) listener(method === 'runQuery' ? payload.sessionId : undefined)
+      }
       return result.value
     }
-

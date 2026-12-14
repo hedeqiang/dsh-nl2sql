@@ -91,7 +91,7 @@ try {
     await assert.rejects(tool('nl2sql_query', { sql: 'DELETE FROM "app-logs"' }), /read-only/)
     assert.equal(log.length, 0)
     const actor = { id: 'u1', role: 'analyst', kind: 'lark', datasourceIds: [ds.id], rowRules: [{ column: 'region', values: ['hk'] }, { column: 'code', values: ['1', '2'] }] }
-    const result = await service.runQuery({ sql, actor, datasourceId: ds.id, maxRows: 2 })
+    const result = await service.runQuery({ sql, actor, datasourceId: ds.id, maxRows: 2, sessionId: 'workspace-test' })
     assert.match(log[0], /"region" IN \('hk'\)/)
     assert.match(log[0], /CAST\("code" AS varchar\) IN \('1', '2'\)/)
     assert.match(log[0], /LIMIT 3$/)
@@ -102,6 +102,14 @@ try {
     const history = await call('listHistory', {})
     assert.ok(history.some(h => h.status === 'blocked'))
     assert.ok(history.some(h => h.resultId === result.resultId))
+    const entries = await call('listHistory', { resultsOnly: true, sessionId: 'workspace-test' })
+    assert.deepEqual(entries.map(h => h.resultId), [result.resultId])
+    assert.deepEqual(entries[0].fields, ['region', 'email', 'code'])
+    assert.equal(entries[0].logstore, 'app-logs')
+    assert.deepEqual(await call('listHistory', { resultsOnly: true, sessionId: 'workspace-test', compact: true }), [{ sessionId: 'workspace-test', resultId: result.resultId }])
+    assert.deepEqual(await call('listHistory', { resultsOnly: true, sessionId: 'different-session' }), [])
+    assert.deepEqual((await call('getResult', { resultId: entries[0].resultId })).rows, result.rows)
+    assert.equal(log.length, 1, 'browsing a saved result must not rerun SQL')
     publicOnly(history)
   })
 
@@ -111,7 +119,9 @@ try {
       meta: { progress: 'Complete', hasSQL: true, keys: ['value'], columnTypes: ['varchar'] },
       data: [{ value: 'hidden-field-content' }],
     } })
-    const r = await call('runQuery', { datasourceId: ds.id, sql: 'SELECT "password" AS value FROM "app-logs"' })
+    const r = await call('runQuery', { datasourceId: ds.id, sessionId: 'workspace-rerun', sql: 'SELECT "password" AS value FROM "app-logs"' })
+    const scoped = await call('listHistory', { sessionId: 'workspace-rerun', resultsOnly: true, compact: true })
+    assert.deepEqual(scoped, [{ resultId: r.resultId, sessionId: 'workspace-rerun' }])
     assert.deepEqual(r.rows, [['******']])
     assert.equal(r.columns[0].masked, true)
   })

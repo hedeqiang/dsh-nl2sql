@@ -466,7 +466,7 @@ function registerRpc(ctx, service) {
     analyzeSchema: (p) => service.annotatedSchema(p.id, { refresh: Boolean(p.refresh), ...(Array.isArray(p.tables) ? { tables: p.tables.slice(0, 200) } : {}) }),
     getSettings: () => service.getSettings(),
     saveSettings: (p) => service.saveSettings(p),
-    runQuery: (p) => service.runQuery({ sql: p.sql, datasourceId: p.datasourceId, title: p.title, chart: p.chart, source: 'ui', confirmScan: Boolean(p.confirmScan), useCache: Boolean(p.useCache) }),
+    runQuery: (p) => service.runQuery({ sql: p.sql, datasourceId: p.datasourceId, sessionId: p.sessionId, title: p.title, chart: p.chart, source: 'ui', confirmScan: Boolean(p.confirmScan), useCache: Boolean(p.useCache) }),
     getResult: (p) => service.getResult(p.resultId),
     sessionInfo: (p) => service.sessionInfo(p.sessionId),
     bindSession: (p) => service.bindSession(p.sessionId, p.datasourceId ?? null),
@@ -493,9 +493,15 @@ function registerRpc(ctx, service) {
     sendToChannel: (p) => service.sendToChannel({ ...p, source: p.source === 'dashboard' ? 'dashboard' : 'ui' }),
     sendDashboard: (p) => service.sendDashboard(p),
     previewAssistantMessage: (p) => service.previewAssistantMessage(p),
+    replyResultCounts: (p) => service.replyResults({ sessionId: p.sessionId, includeIds: p.includeIds === true }),
+    listReplyResults: (p) => service.listReplyResults(p),
     sendAssistantMessage: (p) => service.sendAssistantMessage(p),
     listDeliveries: (p) => service.listDeliveries(p?.limit ?? 100),
-    listHistory: (p) => service.listHistory(p ?? {}),
+    listHistory: (p) => {
+      const entries = service.listHistory(p ?? {})
+      return p?.compact && p.sessionId && p.resultsOnly
+        ? entries.map(({ resultId, sessionId }) => ({ resultId, sessionId })) : entries
+    },
     clearHistory: () => service.clearHistory(),
     deleteHistory: (p) => service.deleteHistory(p ?? {}),
     explain: (p) => service.explain({ sql: p.sql, datasourceId: p.datasourceId }),
@@ -697,4 +703,3 @@ function registerAnalysisTools(ctx, service) {
     }),
   })
 }
-
