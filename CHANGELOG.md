@@ -5,6 +5,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
+### Added
+- **Query scopes across five engines.** Browse and switch MySQL databases, PostgreSQL databases and schemas, Elasticsearch indices and aliases, SLS Projects and Logstores, and SQLite tables on a saved connection. Search, favorite or revisit resources and set a time window for Elasticsearch or SLS.
+- **Session and one-off queries.** Use `nl2sql_scope` to discover resources, set the current conversation's scope or restore defaults. Pass `queryScope` to target a single query or each side of a reconciliation independently. `nl2sql_sls` remains available for SLS.
+- **Results workspace.** Open results for one reply, a conversation or all sources. Search results, expand log entries, switch between raw tables and JSON, and choose chart types, dimensions and measures. Review and share up to ten selected results together through Lark or another configured channel.
+
+### Changed
+- Chat queries start as compact summaries. Expand a card for its original actions or open the result directly from the reply.
+- Queries, schemas, caches, history and saved tasks retain their resource scope. Shared members, bots and MCP tokens keep their original access boundary. Additional resources can be granted in Access control.
+
+### Fixed
+- SLS pickers now open after loading, filter by name and clear the previous Logstore when changing Projects. Manual entry is available without listing permissions.
+- Restore missing result titles and source details from saved results. Skip expired snapshots when opening a reply and keep pagination aligned across views.
+
+### Upgrade notes
+- Existing connections remain separate. Re-save scheduled reports marked for synchronization before changing defaults. For older results without a recorded scope, select the intended resource and run the SQL again.
+
 ## [0.19.0] - 2026-12-14
 
 ### Added
@@ -273,7 +291,8 @@ These features are tested with local databases and fake IM / Lark servers; real 
 
 - Redesigned UI; Lark push (Markdown and native charts); access control, feedback loop, dashboard global filters; PostgreSQL / Elasticsearch, SSH tunnels, privacy settings, automatic overviews, scheduled reports; semantic layer, ER graph, scan guard, history and audit, dashboards; first version.
 
-[Unreleased]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.17.0...v0.18.0
