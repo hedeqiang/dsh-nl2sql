@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
 ### Added
 - **Alibaba Cloud SLS.** Select a regional Project and Logstore, discover indexed fields, ask read-only SQL questions, and chart log volume over time. HTTP overviews include status distribution, response rates and latency percentiles where supported. Includes an opt-in live comparison with SLS histograms.
 - **Check all connections.** Verify all configured sources, including uploaded files, with per-source latency, errors and write-access warnings.
@@ -271,7 +273,8 @@ These features are tested with local databases and fake IM / Lark servers; real 
 
 - Redesigned UI; Lark push (Markdown and native charts); access control, feedback loop, dashboard global filters; PostgreSQL / Elasticsearch, SSH tunnels, privacy settings, automatic overviews, scheduled reports; semantic layer, ER graph, scan guard, history and audit, dashboards; first version.
 
-[Unreleased]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/hedeqiang/dsh-nl2sql/compare/v0.16.0...v0.17.0
