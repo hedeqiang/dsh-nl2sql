@@ -19,17 +19,20 @@
     }
     async function refreshDatasources() {
       try {
-        const datasources = await call('listDatasources')
+        const datasources = await call('listDatasources', {}, AbortSignal.timeout(15000))
         store.set({ datasources, loaded: true, error: null })
       } catch (error) {
         store.set({ loaded: true, error: error.message })
       }
     }
     const sessionInfoCache = createStore({})
-    async function loadSessionInfo(sessionId) {
-      try {
-        const info = await call('sessionInfo', { sessionId })
-        sessionInfoCache.set({ [sessionId]: info })
-      } catch {}
+    const infoRequests = new Map()
+    function loadSessionInfo(sessionId) {
+      if (!sessionId || infoRequests.has(sessionId)) return infoRequests.get(sessionId)
+      const previous = sessionInfoCache.get()[sessionId]
+      const request = call('sessionInfo', { sessionId }, AbortSignal.timeout(10000)).then(info => {
+        if (sessionInfoCache.get()[sessionId] === previous) sessionInfoCache.set({ [sessionId]: info })
+      }).catch(() => {}).finally(() => infoRequests.delete(sessionId))
+      infoRequests.set(sessionId, request)
+      return request
     }
-

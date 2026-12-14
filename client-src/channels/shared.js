@@ -38,12 +38,21 @@
     }
 
     function makeReplyAction(ctx) {
-      return function Nl2SqlReplySend({ messageId, sessionId }) {
+      function ReplyWithMetadata({ messageId, sessionId }) {
         const t = useMemo(() => ctx.locale.bind(NS), [])
         const info = useSyncExternalStore(sessionInfoCache.subscribe, () => sessionInfoCache.get()[sessionId], () => sessionInfoCache.get()[sessionId])
         useEffect(() => { if (sessionId && !info) loadSessionInfo(sessionId) }, [sessionId])
-        if (!info || (info.preset !== PRESET && !info.boundDatasourceId)) return null
+        if (info?.preset !== PRESET) return null
         return h(ReplyActions, { key: `${sessionId}:${messageId}`, t, sessionId, messageId })
+      }
+      function LiveReply({ messageId, sessionId, useSessions }) {
+        const preset = useSessions(state => state.byId[sessionId]?.projectionValues?.agentPreset)
+        const t = useMemo(() => ctx.locale.bind(NS), [])
+        return preset === PRESET ? h(ReplyActions, { key: `${sessionId}:${messageId}`, t, sessionId, messageId }) : null
+      }
+      return function Nl2SqlReplySend(props) {
+        if (!props.sessionId) return null
+        return h(props.useSessions ? LiveReply : ReplyWithMetadata, props)
       }
     }
 

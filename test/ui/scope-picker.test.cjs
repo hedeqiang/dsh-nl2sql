@@ -30,9 +30,9 @@ const modules = [process.env.NL2SQL_UI_MODULES, '/tmp/node_modules', path.join(r
     const { method, payload } = JSON.parse(init.body)
     calls.push({ method, payload })
     let value, error
-    if (method === 'sessionInfo') value = info(payload.sessionId)
+    if (method === 'sessionInfo') value = payload.sessionId === 'bound-general' ? { preset: 'general', boundDatasourceId: 'pg', datasourceId: 'pg' } : info(payload.sessionId)
     if (method === 'listDatasources') value = datasources
-    if (method === 'listHistory') value = []
+    if (method === 'listHistory') value = payload.sessionId === 'bound-general' ? [{ sessionId: 'bound-general', resultId: 'old' }] : payload.sessionId === 'mysql-slow' ? await new Promise(() => {}) : []
     if (method === 'discoverResources') {
       if (deny) error = 'denied'
       else if (payload.kind === 'schemas' && payload.database === 'slow') value = await new Promise(resolve => { release = resolve })
@@ -75,6 +75,30 @@ const modules = [process.env.NL2SQL_UI_MODULES, '/tmp/node_modules', path.join(r
   const updates = () => calls.filter(c => c.method === 'setQueryScope')
   try {
     await act(async () => plugin.apply(ctx))
+    await test('ordinary new window never shows bound database or previous query controls', async () => {
+      await mount('bound-general')
+      assert.ok(!query('.n2s-composer'), 'data controls leaked into ordinary conversation')
+      assert.ok(!calls.some(c => ['listHistory', 'listDatasources'].includes(c.method)))
+    })
+    await test('slow count never leaves a persistent loading placeholder in the composer', async () => {
+      await mount('mysql-slow')
+      assert.doesNotMatch(query('#root').textContent, /查询结果…|加载中/)
+      await mount('bound-general')
+      assert.ok(!query('.n2s-composer'), 'switched away from slow session')
+    })
+    await test('live preset changes hide the composer even with cached Data Q&A metadata', async () => {
+      const renderPreset = async agentPreset => {
+        const useSessions = selector => selector({ byId: { pg: { projectionValues: { agentPreset } } } })
+        await act(async () => root.render(React.createElement(composer, { sessionId: 'pg', useSessions })))
+        await settle()
+      }
+      await renderPreset('nl2sql'); assert.ok(trigger())
+      const before = calls.length
+      await renderPreset('standard'); assert.ok(!query('.n2s-composer'))
+      await renderPreset(null); assert.ok(!query('.n2s-composer'))
+      assert.equal(calls.length, before)
+      await renderPreset('nl2sql'); assert.ok(trigger())
+    })
     await test('legacy MySQL default, empty target, search, recent, favorite, refresh, reset', async () => {
       await mount('legacy'); assert.equal(trigger().title, 'ledger')
       await mount('mysql-a'); await click(trigger())

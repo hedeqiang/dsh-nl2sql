@@ -43,9 +43,11 @@
       const label = (i) => (i === 0 ? t('rc.tab.summary') : i === 1 ? t('rc.tab.mismatches') : i === 2 ? fmt(t, 'rc.tab.only', { side: lname }) : fmt(t, 'rc.tab.only', { side: rname }))
       const cur = results[tab]
       return h('div', { className: 'n2s-rc-out' },
-        h('div', { className: `n2s-notice ${s.hasDiff ? 'warn' : 'ok'}`, role: 'status' }, s.hasDiff ? fmt(t, 'rc.hasDiff', { rate: rcPct(s.matchRate) }) : fmt(t, 'rc.noDiff', { rate: rcPct(s.matchRate) })),
+        h('div', { className: `n2s-notice ${s.hasDiff || s.complete === false ? 'warn' : 'ok'}`, role: 'status' }, s.complete === false ? t('rc.incomplete') : fmt(t, s.hasDiff ? 'rc.hasDiff' : 'rc.noDiff', { rate: rcPct(s.matchRate) })),
         h('div', { className: 'n2s-rc-stats' },
-          stat(t('rc.matchRate'), rcPct(s.matchRate), s.matchRate < 1),
+          s.leftKeyCoverage != null || s.rightKeyCoverage != null
+            ? stat(t('rc.keyCoverage'), `${rcPct(s.leftKeyCoverage)} / ${rcPct(s.rightKeyCoverage)}`)
+            : stat(t(s.complete === false ? 'rc.loadedRate' : 'rc.matchRate'), rcPct(s.matchRate), s.matchRate < 1),
           stat(fmt(t, 'rc.rowsOf', { side: lname }), `${formatNumber(s.leftRows)}${s.truncated?.left ? '+' : ''}`),
           stat(fmt(t, 'rc.rowsOf', { side: rname }), `${formatNumber(s.rightRows)}${s.truncated?.right ? '+' : ''}`),
           stat(t('rc.matched'), formatNumber(s.matched)),

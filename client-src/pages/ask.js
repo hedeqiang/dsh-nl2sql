@@ -33,6 +33,9 @@
       const [recentOpen, setRecentOpen] = useState(true)
       const [hiddenRecent, setHiddenRecent] = useState(() => new Set())
       const [override, setOverride] = useState(initialScope)
+      const [mode, setMode] = useState('ask')
+      const sqlOpen = mode === 'sql'
+      const logsOpen = mode === 'logs' && ds?.type === 'sls'
       const drafts = useRef(new Map())
       const isSls = ds?.type === 'sls'
       // Data source switched: reset paging and per-source results during render, so the
@@ -41,6 +44,7 @@
       const [stateFor, setStateFor] = useState(sourceKey)
       if (stateFor !== sourceKey) {
         setStateFor(sourceKey)
+        if (mode === 'logs' && !isSls) setMode('ask')
         drafts.current.clear()
         setOverride(initialScope)
         setExOffset(0); setSql(''); setHiddenRecent(new Set())
@@ -105,23 +109,23 @@
       }
       const submit = () => { if (ds && presetReady && question.trim()) { ask(question.trim()); setQuestion('') } }
       const [uploading, setUploading] = useState(false)
-      const [sqlOpen, setSqlOpen] = useState(false)
       const tableCount = ds?.tableCount ?? data?.tableCount
       const sourceHint = !ds ? t('ask.hint') : !ready
-        ? t(isSls ? (sqlOpen ? 'ask.slsSqlScope' : 'ask.slsChoose') : (sqlOpen ? 'scope.sqlRequired' : 'scope.choose'))
+        ? t(logsOpen ? 'logs.range' : isSls ? (sqlOpen ? 'ask.slsSqlScope' : 'ask.slsChoose') : (sqlOpen ? 'scope.sqlRequired' : 'scope.choose'))
         : isSls || override ? '' : fmt(t, !ds.schemaAnalyzedAt ? 'ask.heroSubNoSchema' : tableCount ? 'ask.heroSub' : 'ask.heroSubShort', { name: ds.name, tables: tableCount })
       const placeholder = ds?.type === 'sls' ? t('ask.slsPlaceholder') : t('ask.placeholder')
       return h('div', null,
         h('div', { className: 'n2s-ask-head' },
-          h('div', { className: 'n2s-seg', role: 'group', 'aria-label': t('tab.ask') },
-            h('button', { type: 'button', 'aria-pressed': !sqlOpen, onClick: () => setSqlOpen(false) }, Icon.spark(14), t('ask.natural')),
-            h('button', { type: 'button', 'aria-pressed': sqlOpen, disabled: !ds, onClick: () => setSqlOpen(true) }, Icon.code(14), t('ask.sql'))),
+          h('div', { className: 'n2s-seg', role: 'group', 'aria-label': t('tab.ask'), style: { maxWidth: '100%' } },
+            h('button', { type: 'button', 'aria-pressed': !sqlOpen && !logsOpen, onClick: () => setMode('ask') }, Icon.spark(14), t('ask.natural')),
+            h('button', { type: 'button', 'aria-pressed': sqlOpen, disabled: !ds, onClick: () => setMode('sql') }, Icon.code(14), t('ask.sql')),
+            isSls && h('button', { type: 'button', 'aria-pressed': logsOpen, onClick: () => setMode('logs') }, Icon.logs(14), t('logs.search'))),
           ds && h('div', { className: 'n2s-row', style: { minWidth: 0, gap: 4 } },
             h('span', { className: 'n2s-small n2s-muted' }, t('sls.scope')),
             h(QueryScopePicker, { key: ds.id, t, ds, scope: queryScope, onApply: changeScope, onClear: override ? () => changeScope(null) : undefined, disabled: running })),
           sourceHint && h('span', { className: `n2s-small n2s-muted${isSls ? '' : ' n2s-ellipsis'}`, title: sourceHint }, sourceHint)),
         uploading && h(UploadDialog, { t, datasources, onClose: () => setUploading(false), onDone: async (res) => { await call('setCurrent', { id: res.datasourceId }).catch(() => {}); await refreshDatasources(); notify(t('up.askHint'), 'ok', 5000) } }),
-        sqlOpen && ds ? h('div', { className: 'n2s-direct' },
+        logsOpen ? h(LogSearch, { key: scopeKey, t, ds, queryScope, ready }) : sqlOpen && ds ? h('div', { className: 'n2s-direct' },
           h('div', { className: 'n2s-sqlbox' },
             h('textarea', { 'aria-label': t('ask.sql'), value: sql, onChange: e => setSql(e.target.value), placeholder: 'SELECT …', spellCheck: false, onKeyDown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && sql.trim() && !running) run() } }),
             h('div', { className: 'n2s-sqlbar' },

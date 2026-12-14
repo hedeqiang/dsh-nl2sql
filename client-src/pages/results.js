@@ -16,7 +16,7 @@
     function mergeReplyInfo(row, fallback) {
       if (!fallback) return row
       const merged = { ...row }
-      for (const key of ['title', 'datasourceId', 'datasourceName', 'queryScope', 'slsScope', 'logstore', 'sql', 'at', 'rows', 'fields']) {
+      for (const key of ['title', 'datasourceId', 'datasourceName', 'queryScope', 'slsScope', 'logstore', 'sql', 'logSearch', 'at', 'rows', 'fields']) {
         const value = row[key]
         if (value == null || (typeof value === 'string' && !value.trim()) || (Array.isArray(value) && !value.length)) merged[key] = fallback[key]
       }
@@ -58,7 +58,7 @@
       const [loadedInfo, setLoadedInfo] = useState(() => new Map())
       const rememberInfo = useCallback(result => {
         const { resultId, title, datasourceId, datasourceName, rowCount, columns, createdAt, sql } = result
-        setLoadedInfo(prev => new Map(prev).set(resultId, { title, datasourceId, datasourceName, ...scopeFields(recordScope(result)), rows: rowCount ?? result.rows.length,
+        setLoadedInfo(prev => new Map(prev).set(resultId, { title, datasourceId, datasourceName, logSearch: result.logSearch, ...scopeFields(recordScope(result)), rows: rowCount ?? result.rows.length,
           fields: columns.map(c => c.name), at: createdAt, sql }))
       }, [])
       const [retry, setRetry] = useState(0)
@@ -80,14 +80,14 @@
           const r = mergeReplyInfo(row, info)
           const ds = datasources.find(d => d.id === r.datasourceId)
           const fields = r.fields ?? r.columns?.map(c => c.name) ?? []
-          const title = r.title?.trim() || fields.join(' · ') || r.sql?.replace(/\s+/g, ' ').trim() ||
+          const title = r.title?.trim() || (r.logSearch && t('logs.search')) || fields.join(' · ') || r.sql?.replace(/\s+/g, ' ').trim() ||
             (list.loading ? t('pre.loading') : `${t('hist.untitled')} · ${r.resultId}`)
           const name = r.datasourceName || ds?.name || r.datasourceId
           // A connection's defaults can change after the snapshot was created.
           const queryScope = recordScope(r)
           const resource = scopePath(queryScope) || r.logstore
           const scopeLabel = scopeSummary(t, queryScope) || resource
-          return { ...r, title, name, resource, scopeLabel, indexText: [title, name, scopeLabel, resource?.replaceAll(' / ', '/'), queryScope?.timeField, ...(queryScope?.indices ?? []), r.sql, ...fields].join(' ').toLowerCase() }
+          return { ...r, title, name, resource, scopeLabel, indexText: [title, name, scopeLabel, resource?.replaceAll(' / ', '/'), queryScope?.timeField, ...(queryScope?.indices ?? []), r.sql, r.logSearch?.keywords, r.logSearch?.level, ...fields].join(' ').toLowerCase() }
         })
       }, [list.value, list.loading, loadedInfo, initial, datasources, scope, sessionId, messageId, replyIds, t, reruns])
       const needle = search.trim().toLowerCase()
@@ -144,7 +144,7 @@
                 disabled: batch.length >= 10 && !checked.includes(r.resultId),
                 onChange: e => setChecked(e.target.checked ? [...checked, r.resultId] : checked.filter(id => id !== r.resultId)) }),
               h('button', { type: 'button', ref: i === index ? active : null, 'aria-current': i === index ? 'true' : undefined, onClick: () => select(r.resultId), title: [r.title, r.name, r.scopeLabel, sourceLabel(t, r.source), r.at && relTime(t, r.at)].filter(Boolean).join(' · ') },
-                h('span', null, i + 1), h('div', null, h('b', null, r.title), h('small', null, [r.name, r.resource, r.rows != null && fmt(t, 'result.rows', { count: r.rows })].filter(Boolean).join(' · ')))))),
+                h('span', null, i + 1), h('div', null, h('b', null, r.title), h('small', null, [r.name, r.resource, r.rows != null && (r.logSearch ? fmt(t, 'logs.rows', { n: r.rows }) : fmt(t, 'result.rows', { count: r.rows }))].filter(Boolean).join(' · ')))))),
               entries.length >= 1000 && h('small', null, t('ws.limit')))),
           current ? h(WorkspaceSnapshot, { key: `${current.resultId}:${retry}`, t, entry: current, sessionId: scope || undefined, initial: initial?.resultId === current.resultId && Array.isArray(initial.rows) ? initial : null, onClose, onSnapshot, rememberInfo: messageId ? rememberInfo : null, addRerun: messageId ? null : addRerun, selecting: !!checked })
             : h('div', { className: 'n2s-work-empty', role: 'status' }, list.loading ? t('pre.loading') : list.error?.message || t(entries.length ? 'ws.none' : messageId ? 'ws.noReplyResults' : 'ws.empty'),
@@ -163,9 +163,9 @@
       if (result) return h(WorkspaceDetail, { t, result, entry, onClose, selecting })
       if (snapshot.loading) return h('div', { className: 'n2s-work-empty' }, t('pre.loading'))
       return h('div', { className: 'n2s-work-empty' },
-        h('div', null, error || snapshot.error?.message || t(addRerun ? 'result.expired' : 'ws.replyExpired')),
-        h('pre', { className: 'n2s-code' }, entry.sql),
-        snapshot.error || !addRerun ? h('button', { className: 'n2s-btn', onClick: snapshot.reload }, t('ws.refresh')) :
+        h('div', null, error || snapshot.error?.message || t(entry.logSearch ? 'logs.expired' : addRerun ? 'result.expired' : 'ws.replyExpired')),
+        !entry.logSearch && entry.sql && h('pre', { className: 'n2s-code' }, entry.sql),
+        snapshot.error || !addRerun || entry.logSearch || !entry.sql ? h('button', { className: 'n2s-btn', onClick: snapshot.reload }, t('ws.refresh')) :
           addRerun && h('button', { className: 'n2s-btn', disabled: busy || !entry.datasourceId || !entry.sql, onClick: () => run(async () => {
             try { addRerun(await call('runQuery', { datasourceId: entry.datasourceId, sessionId, originalResultId: entry.resultId, ...scopeFields(recordScope(entry)), sql: entry.sql, title: entry.title })) }
             catch (e) { setError(e.message) }
@@ -174,7 +174,10 @@
 
     function WorkspaceDetail({ t, result, entry, onClose, selecting }) {
       const log = logColumns(result)
+      const sample = result.logSearch
+      const [template, setTemplate] = useState(null)
       const canChart = useMemo(() => {
+        if (result.logSearch) return false
         const { dimensions, metrics } = workspaceFields(result)
         return metrics.length && (result.rows.length === 1 || dimensions.length || metrics.length >= 2)
       }, [result])
@@ -191,14 +194,18 @@
       }
       const filtered = useMemo(() => {
         const q = filter.trim().toLowerCase()
-        const rows = q ? result.rows.filter(row => row.some(v => String(v).toLowerCase().includes(q))) : result.rows
-        return { ...result, rows, rowCount: rows.length }
-      }, [filter, result])
+        const col = result.columns.findIndex(c => c.name === 'template')
+        const rows = q || template ? result.rows.filter(row => (!template || logFocus(row[col] || '').body === template) && (!q || row.some(v => String(v).toLowerCase().includes(q)))) : result.rows
+        return { ...result, rows, rowCount: rows.length, minuteSeries: q || template ? undefined : result.minuteSeries }
+      }, [filter, result, template])
+      const localFilter = !!(filter.trim() || template)
+      const viewKey = JSON.stringify([mode, page, filter, template])
+      const chooseTemplate = value => { setTemplate(value); setPage(0); setMode('logs'); setFilter('') }
       const count = filtered.rows.length
       const size = 50
       const slice = { ...filtered, rows: filtered.rows.slice(page * size, (page + 1) * size) }
       const when = result.createdAt || entry.at
-      const scopeLabel = scopeSummary(t, recordScope(result)) || entry.scopeLabel
+      const scopeLabel = result.minuteSeries ? `${scopePath(recordScope(result))} · ${logInterval(result.minuteSeries.from, result.minuteSeries.to, result.minuteSeries.timeZone)}` : (sample || result.logExample ? scopePath(recordScope(result)) : scopeSummary(t, recordScope(result))) || entry.scopeLabel
       const icons = { logs: Icon.logs, table: Icon.table, json: Icon.json, chart: Icon.chart }
       return h('div', { className: 'n2s-work-detail' },
         h('div', { className: 'n2s-work-tools' },
@@ -209,25 +216,34 @@
             result.filters?.length > 0 && h('span', { className: 'n2s-badge blue', title: result.filters.map(f => f.description).join('\n') }, fmt(t, 'filter.appliedCount', { count: result.filters.length })),
             flash && h('span', { role: 'status' }, flash),
             result.columns.some(c => c.masked) && h('span', { className: 'n2s-badge warn' }, t('result.masked')),
-            result.truncated && h('span', { className: 'n2s-badge warn' }, t('result.truncated'))),
+            !sample && result.truncated && h('span', { className: 'n2s-badge warn' }, t('result.truncated'))),
           h('div', { className: 'n2s-row n2s-work-actions' }, h('div', { className: 'n2s-seg', role: 'group', 'aria-label': t('ws.viewMode') }, modes.map(m => h('button', { type: 'button', key: m, 'aria-pressed': mode === m, onClick: () => setMode(m) }, icons[m](15), h('span', null, t(`ws.${m}`))))),
             h('div', { className: 'n2s-work-commands' },
-            h('button', { className: 'n2s-btn small ghost', 'aria-expanded': sql, onClick: () => setSql(v => !v) }, Icon.code(), t('ws.sql')),
+            !sample && h('button', { className: 'n2s-btn small ghost', 'aria-expanded': sql, onClick: () => setSql(v => !v) }, Icon.code(), t('ws.sql')),
             h('button', { className: 'n2s-btn small ghost', disabled: !count, onClick: () => download(`${safeName(entry.title)}.csv`, new Blob([toCsv(filtered)], { type: 'text/csv;charset=utf-8' })) }, Icon.download(), t('result.csv')),
             !selecting && h(ShareButton, { t, items: [result] }),
             h(Dropdown, { label: t('result.more'), trigger: { content: Icon.more() }, items: [
-              { label: t('result.copySql'), icon: Icon.copy(), onClick: copySql },
-              { label: t('result.excel'), icon: Icon.download(), disabled: !!filter.trim(), onClick: () => exportExcel({ resultIds: [result.resultId], title: entry.title }) },
+              !sample && { label: t('result.copySql'), icon: Icon.copy(), onClick: copySql },
+              { label: t('result.excel'), icon: Icon.download(), disabled: localFilter, onClick: () => exportExcel({ resultIds: [result.resultId], title: entry.title }) },
               entry.sessionId && fbCtx.openSession && { label: t('hist.openSession'), icon: Icon.external(), onClick: () => { onClose?.(); fbCtx.openSession(entry.sessionId) } },
             ] }))),
-          sql && h('div', null, h('button', { className: 'n2s-btn small ghost', onClick: copySql }, Icon.copy(), t('result.copySql')), h('pre', { className: 'n2s-code' }, prettySql(result.sql)))),
+          !sample && sql && h('div', null, h('button', { className: 'n2s-btn small ghost', onClick: copySql }, Icon.copy(), t('result.copySql')), h('pre', { className: 'n2s-code' }, prettySql(result.sql)))),
         h('div', { className: 'n2s-row n2s-work-find' },
+          template && h('div', { className: 'n2s-row n2s-log-active', style: { flexBasis: '100%', minWidth: 0 } },
+            h('code', { className: 'n2s-ellipsis n2s-grow', title: template }, template),
+            h('button', { type: 'button', className: 'n2s-btn small ghost', onClick: () => chooseTemplate(null) }, Icon.close(13), t('logs.clear'))),
           h('div', { className: 'n2s-search n2s-grow' }, h('span', { className: 'n2s-ico' }, Icon.search()), h('input', { type: 'search', className: 'n2s-input', placeholder: t('ws.filter'), 'aria-label': t('ws.filter'), value: filter, onChange: e => { setFilter(e.target.value); setPage(0) } })),
-          h('span', { className: 'n2s-muted n2s-small', role: 'status' }, fmt(t, 'result.rows', { count: filter.trim() ? `${count} / ${result.rows.length}` : count }))),
-        h('div', { className: 'n2s-work-data', key: mode === 'chart' ? mode : `${mode}-${page}-${filter}` }, !count ? h('div', { className: 'n2s-work-empty' }, t(filter ? 'ws.none' : 'result.empty')) :
-          mode === 'table' ? h(DataTable, { result: slice, raw: true }) :
+          h('span', { className: 'n2s-muted n2s-small', role: 'status' }, fmt(t, 'result.rows', { count: localFilter ? `${count} / ${result.rows.length}` : count })),
+          sample && localFilter && h('span', { className: 'n2s-muted n2s-small', style: { flexBasis: '100%' } }, t('logs.shareAll'))),
+        h('div', { className: 'n2s-work-data', key: result.logExample ? result.resultId : mode === 'chart' ? mode : viewKey },
+          sample && h(LogSampleSummary, { t, result, selected: template, onSelect: chooseTemplate }),
+          filtered.minuteSeries && h(MinuteSummary, { t, series: filtered.minuteSeries }),
+          result.logExample && h('div', { className: 'n2s-small' }, logInterval(result.logExample.from, result.logExample.to),
+            count > 0 && result.rows[0][0] > 0 && h(LogExamples, { key: result.resultId, result, sessionId: entry.sessionId, t })),
+          !count ? h('div', { className: 'n2s-work-empty' }, t(localFilter ? 'ws.none' : sample ? 'logs.empty' : 'result.empty')) :
+          mode === 'table' ? h(DataTable, { key: viewKey, result: slice, raw: true }) :
           mode === 'chart' ? h(WorkspaceChart, { result: filtered, t, choice, onChange: setChoice }) :
-          h(WorkspaceRows, { t, mode, result: slice })),
+          h(WorkspaceRows, { key: viewKey, t, mode, result: slice, expandFirst: !!template && page === 0 })),
         mode !== 'chart' && count > size && h('div', { className: 'n2s-row n2s-work-pages' },
           h('button', { className: 'n2s-btn small', disabled: !page, onClick: () => setPage(page - 1) }, t('wr.prev')),
           `${page + 1} / ${Math.ceil(count / size)}`,

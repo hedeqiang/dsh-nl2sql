@@ -66,7 +66,8 @@ export function parseBotCommand(text) {
  * reads like "no such order"), keep at most the last 4.
  */
 export function selectReplyResults(results) {
-  let list = results.filter(r => !r.hidden)
+  // Do not attach raw log samples automatically to group replies.
+  let list = results.filter(r => !r.hidden && !r.logSearch)
   if (list.some(r => !r.error && r.rows?.length)) list = list.filter(r => r.error || r.rows?.length)
   return list.slice(-4)
 }

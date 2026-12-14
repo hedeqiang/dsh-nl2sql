@@ -200,6 +200,8 @@ export function compareResults(left, right, spec, { leftName = '左侧', rightNa
       duplicates: { left: L.duplicates, right: R.duplicates },
       matched, onlyLeft, onlyRight, mismatchedRows,
       consistent: matched - mismatchedRows,
+      leftKeyCoverage: L.unique && !left.truncated && !right.truncated ? matched / L.unique : null,
+      rightKeyCoverage: R.unique && !left.truncated && !right.truncated ? matched / R.unique : null,
       keyMatchRate: union ? matched / union : 1,
       matchRate: union ? (matched - mismatchedRows) / union : 1,
       columns,
@@ -285,10 +287,13 @@ export function summaryMarkdown(run) {
   if (run.error) return `**对账失败**：${run.error}`
   const s = run.summary
   const lines = []
-  lines.push(s.hasDiff ? `**发现差异** · 一致率 **${pct(s.matchRate)}**` : `<font color='green'>**两边一致**</font> · 一致率 **${pct(s.matchRate)}**`)
+  lines.push(s.complete === false ? `**对账不完整** · 已加载行一致率 **${pct(s.matchRate)}**` : s.hasDiff ? `**发现差异** · 一致率 **${pct(s.matchRate)}**` : `<font color='green'>**两边一致**</font> · 一致率 **${pct(s.matchRate)}**`)
   lines.push('')
   lines.push(`- 左侧 **${run.left.datasourceName}**：${s.leftRows.toLocaleString('en-US')} 行${s.truncated.left ? '（已截断）' : ''}`)
   lines.push(`- 右侧 **${run.right.datasourceName}**：${s.rightRows.toLocaleString('en-US')} 行${s.truncated.right ? '（已截断）' : ''}`)
+  if (s.leftKeyCoverage != null || s.rightKeyCoverage != null) {
+    lines.push(`- 在另一侧找到的键占比 · 左侧 ${s.leftKeyCoverage == null ? '—' : pct(s.leftKeyCoverage)}，右侧 ${s.rightKeyCoverage == null ? '—' : pct(s.rightKeyCoverage)}`)
+  }
   lines.push(`- 匹配的键 ${s.matched.toLocaleString('en-US')}，仅左侧 ${s.onlyLeft > 0 ? `<font color='red'>${s.onlyLeft}</font>` : 0}，仅右侧 ${s.onlyRight > 0 ? `<font color='red'>${s.onlyRight}</font>` : 0}${s.columns.length ? `，值不一致 ${s.mismatchedRows > 0 ? `<font color='red'>${s.mismatchedRows}</font>` : 0} 行` : ''}`)
   const withTotals = s.columns.filter(c => c.leftTotal !== undefined)
   if (s.columns.length) {

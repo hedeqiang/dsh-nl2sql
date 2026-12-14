@@ -31,7 +31,16 @@
       return v || fallback
     }
 
+    function MinuteSummary({ t, series }) {
+      return h('div', { className: 'n2s-small', style: { padding: '6px 10px' } },
+        h('strong', null, fmt(t, 'logs.intervalCount', { minutes: series.minutes, total: formatNumber(series.total), avg: formatNumber(series.perMinute), empty: series.emptyMinutes })),
+        series.emptyMinutes > 0 && h('span', { className: 'n2s-muted' }, ' ', t('logs.zeroNote')))
+    }
+
     function buildOption(result, chart, el) {
+      if (result.minuteSeries && ['line', 'bar', 'area'].includes(chart.type) && chart.x === result.columns[0].name) {
+        result = { ...result, rows: result.minuteSeries.timeline }
+      }
       const label = cssVar(el, '--dsw-alias-label-secondary', '#888')
       const text = cssVar(el, '--dsw-alias-label-primary', '#222')
       const border = cssVar(el, '--dsw-alias-border-l1', 'rgba(128,128,128,.25)')
@@ -226,6 +235,11 @@
 
     /** One rendered result: chart switcher, chart/table, SQL and actions. */
     function ResultView({ result: initialResult, t, compact, onPinned, hideSql, question, onFeedback, embedded }) {
+      if (initialResult.logSearch) return h(WorkspaceDetail, { t, result: initialResult, entry: { name: initialResult.datasourceName, title: initialResult.title } })
+      return h(SqlResultView, { result: initialResult, t, compact, onPinned, hideSql, question, onFeedback, embedded })
+    }
+
+    function SqlResultView({ result: initialResult, t, compact, onPinned, hideSql, question, onFeedback, embedded }) {
       const [result, setResult] = useState(initialResult)
       const scope = recordScope(result)
       useEffect(() => { setResult(initialResult) }, [initialResult])
@@ -351,8 +365,10 @@
           h('span', { className: 'n2s-grow' }),
           result.resultId && h(ResultLauncher, { t, result, sessionId: onFeedback?.sessionId }),
           chartPicker),
-        scopePath(scope) && h('div', { className: 'n2s-muted n2s-small', style: { overflowWrap: 'anywhere' } }, scopeSummary(t, scope)),
+        scopePath(scope) && h('div', { className: 'n2s-muted n2s-small', style: { overflowWrap: 'anywhere' } }, result.minuteSeries ? `${scopePath(scope)} · ${logInterval(result.minuteSeries.from, result.minuteSeries.to, result.minuteSeries.timeZone)}` : result.logExample ? `${scopePath(scope)} · ${logInterval(result.logExample.from, result.logExample.to)}` : scopeSummary(t, scope)),
+        result.minuteSeries && h(MinuteSummary, { t, series: result.minuteSeries }),
         body,
+        result.logExample && result.rows[0]?.[0] > 0 && h(LogExamples, { key: result.resultId, result, sessionId: onFeedback?.sessionId, t }),
         ...extend.resultPanels.map((C, k) => h(C, { key: `rp${k}`, t, result })),
         h('div', { className: 'n2s-result-foot' },
           !hideSql && h('button', { type: 'button', className: 'n2s-btn small ghost', 'aria-expanded': showSql, onClick: () => setShowSql(v => !v) }, Icon.code(14), t('result.sql')),

@@ -199,7 +199,10 @@ export function suggestChart(columns, rows) {
   const time = columns.filter(c => c.kind === 'time')
   const num = columns.filter(c => c.kind === 'number')
   const cat = columns.filter(c => c.kind === 'text')
-  if (rows.length === 1 && num.length >= 1 && columns.length <= 4) return { type: 'kpi', y: num.map(c => c.name) }
+  // A single point can't express correlation. Keep its date/category visible
+  // and never hide later measures behind the first pair of numeric columns.
+  if (rows.length === 1) return num.length && num.length === columns.length && columns.length <= 4
+    ? { type: 'kpi', y: num.map(c => c.name) } : { type: 'table' }
   if (time.length >= 1 && num.length >= 1) {
     return { type: 'line', x: time[0].name, y: num.slice(0, 4).map(c => c.name), ...(cat.length >= 1 && num.length === 1 ? { series: cat[0].name } : {}) }
   }
@@ -240,7 +243,10 @@ export function labelColumnIndex(columns, x) {
   return columns.findIndex(usable)
 }
 
-const round = (n) => Number(Number(n).toFixed(4))
+const round = (n) => {
+  const value = Number(Number(n).toFixed(4))
+  return value === 0 ? 0 : value
+}
 
 /**
  * Per-column statistics of a result, for models that may not see its rows.
@@ -252,7 +258,7 @@ const round = (n) => Number(Number(n).toFixed(4))
  */
 export function summarize(columns, rows, { x } = {}) {
   const li = labelColumnIndex(columns, x)
-  const label = (r) => (li >= 0 && r[li] !== null && r[li] !== undefined ? String(r[li]).slice(0, 60) : undefined)
+  const label = (r) => (li >= 0 && r[li] !== null && r[li] !== undefined ? String(r[li]).slice(0, 60) : null)
   // Time series (one row per time label) are summarised in time order; long-format multi-series results are not.
   const isSeries = li >= 0 && columns[li].kind === 'time' && new Set(rows.map(r => String(r[li]))).size === rows.length
   const ordered = isSeries ? [...rows].sort((a, b) => String(a[li] ?? '').localeCompare(String(b[li] ?? ''))) : rows

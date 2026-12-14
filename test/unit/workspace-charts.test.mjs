@@ -68,4 +68,13 @@ await test('skip private identifiers, nulls and unsafe integers; support single 
   assert.equal(plot(r), null)
   assert.equal(plot(data({ day: 'time', n: 'number' }, [['2026-01-01', null]])), null)
 })
+await test('complete SLS count trend inserts empty minutes without changing raw data', () => {
+  const r = data({ minute_local: 'time', events: 'number' }, [['2026-12-14 19:01', 1]])
+  r.minuteSeries = { minutes: 3, timeline: [['2026-12-14 19:00', 0], ...r.rows, ['2026-12-14 19:02', 0]] }
+  assert.deepEqual(option(plot(r)).series[0].data, [0, 1, 0])
+  assert.equal(r.rows.length, 1)
+  const interval = new Function(`${source('pages/log-search')};return logInterval`)()
+  assert.match(interval(1797246000, 1797246900, 'UTC'), /11:00:00 – 11:15:00 UTC/)
+  assert.match(interval(1797246000, 1797246900, 'Asia/Shanghai'), /19:00:00 – 19:15:00 Asia\/Shanghai/)
+})
 summary('workspace charts')

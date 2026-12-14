@@ -122,7 +122,7 @@
                 h('td', { className: 'n2s-mono n2s-muted' }, c.columnType),
                 h('td', { style: { whiteSpace: 'normal', maxWidth: 360 } },
                   h('div', { className: 'n2s-row', style: { gap: 4 } }, c.roles.filter(r => r !== 'text').map(r => h('span', { key: r, className: `n2s-badge ${r === 'sensitive' ? 'warn' : r === 'measure' || r === 'time' ? 'blue' : ''}` }, t(`col.${r}`))), c.comment && h('span', { className: 'n2s-muted' }, c.comment))),
-                h('td', { className: 'n2s-muted', title: (c.values ?? []).map(v => `${v.value}(${v.count})`).join(', ') }, (c.values ?? []).slice(0, 4).map(v => `${v.value}`).join(' · '))))))),
+                h('td', { className: 'n2s-muted', title: c.values?.length ? [t('schema.sampleHint'), c.sampledAt && new Date(c.sampledAt).toLocaleString(uiLocale()), c.values.map(v => `${v.value}(${v.count})`).join(', ')].filter(Boolean).join(' · ') : '' }, (c.values ?? []).slice(0, 4).map(v => `${v.value}`).join(' · '))))))),
             (tbl.indexes.length > 0 || rels2.length > 0) && h('div', { className: 'n2s-detail-meta' },
               tbl.indexes.length > 0 && h('div', null, h('div', { className: 'n2s-h2' }, t('schema.indexes')),
                 h('div', { style: { display: 'grid', gap: 4 } }, tbl.indexes.map(i => h('div', { key: i.name, className: 'n2s-mono n2s-small' }, h('span', { className: 'n2s-muted' }, i.unique ? 'UNIQUE ' : ''), i.name, h('span', { className: 'n2s-faint' }, ` (${i.columns.join(', ')})`))))),

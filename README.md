@@ -146,6 +146,10 @@ Shared users, bots and MCP tokens retain the original access boundary. In **Acce
 
 Shared members and bots are limited to the default logstore unless you add explicit `project.logstore` allow patterns, such as `prod-app.access-logs` or `staging-app.*`. Column rules can include the project, e.g. `prod-app.access-logs.email`. Switching leaves saved defaults unchanged. Re-save pre-upgrade SLS reports before editing defaults so the scheduler receives the pinned scope.
 
+**Log search** in Ask and the `nl2sql_logs` tool read original SLS records. They detect `content`, `message`, `log` and nested JSON even without a SQL field index. Space-separated keywords are combined with AND. Double quotes group words. ERROR includes ERRO and ERR. Choose All to inspect records without a recognized level.
+
+Full-text counts and trends require a complete SLS histogram. Levels and templates cover only the latest sample of up to 500 records, subject to the data source row cap. Select a template to inspect matching redacted messages. Review the sample before sharing because pattern-based masking can miss sensitive values. Chat replies omit automatic log sample attachments. Native search is unavailable to viewers and when row rules, hidden columns or masked columns apply.
+
 For an indexed HTTP code such as `httpCode`, the overview shows valid responses, the 2xx rate, 5xx count and status distribution. With an indexed numeric field such as `cons` or `request_time`, it also shows mean and P95 per status in the original units. Try “How did the 2xx rate change compared with the previous hour, and which codes contributed most?” Logs can include retries. Check final order status separately.
 
 The default lookback is 60 minutes and can be changed per source. [Explicit SQL time predicates take precedence](https://help.aliyun.com/en/sls/quick-guide-to-query-and-analysis). Use both bounds with Unix seconds in `__time__`. Replace `app-logs` with your Logstore name.

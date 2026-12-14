@@ -164,7 +164,7 @@
 /* ask */
 .n2s-ask-head{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;margin:0 0 12px}
 .n2s-ask-head .n2s-seg button{display:inline-flex;align-items:center;gap:6px;height:30px;font-size:13px}
-.n2s-ask-head .n2s-seg{flex:none}
+.n2s-ask-head .n2s-seg{flex:0 1 auto;min-width:0;flex-wrap:wrap;box-sizing:border-box}
 .n2s-ask-head .n2s-ellipsis{margin-inline-start:auto}
 .n2s-ask-head+.n2s-direct .n2s-sqlbox{margin-top:0}
 .n2s-askbox{position:relative;border:.5px solid var(--n2s-line-2);border-radius:16px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.04);transition:border-color .12s,box-shadow .12s}

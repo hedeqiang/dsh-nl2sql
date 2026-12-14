@@ -87,6 +87,7 @@
         const settled = props.phase === 'result'
         const meta = settled ? block.meta : undefined
         const args = settled ? parseArgs(block.call?.argsRaw) : parseArgs(block?.argsRaw)
+        const logs = kind === 'logs' || !!meta?.logSearch
         const question = useToolQuestion(props)
         const intermediate = kind === 'query' && (meta?.hidden || args.show === false)
         const compact = kind !== 'chart' && !intermediate
@@ -99,16 +100,16 @@
           setState('loading')
           try {
             let r = rerun ? null : await call('getResult', { resultId: meta.resultId })
-            if (!r && rerun) r = await call('runQuery', { sql: meta.sql, datasourceId: meta.datasourceId, originalResultId: meta.resultId, ...scopeFields(recordScope(meta)), sessionId: props.sessionId, title: meta.title, chart: meta.chart })
+            if (!r && rerun && !logs) r = await call('runQuery', { sql: meta.sql, datasourceId: meta.datasourceId, originalResultId: meta.resultId, ...scopeFields(recordScope(meta)), sessionId: props.sessionId, title: meta.title, chart: meta.chart })
             if (r) { setResult(r); setState('ok') } else setState('expired')
           } catch (e) {
             setState('error'); setResult({ error: e.message })
           }
-        }, [meta?.resultId, props.sessionId])
+        }, [meta?.resultId, props.sessionId, logs])
         useEffect(() => {
           if (settled && !block.isError && (expanded || (!intermediate && (!compact || meta?.rowCount == null))) && state === 'idle') load(false)
         }, [settled, block.isError, intermediate, compact, meta?.rowCount, expanded, state, load])
-        const title = args.title || (kind === 'chart' ? t('tool.chart') : t('tool.query'))
+        const title = args.title || t(logs ? 'logs.search' : kind === 'chart' ? 'tool.chart' : 'tool.query')
         if (!settled) {
           return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-spin n2s-muted' }), h('span', { className: 'n2s-muted' }, t('tool.running')), h('span', null, title)),
             toolDetails(t('result.sql'), args.sql))
@@ -123,32 +124,36 @@
         if (!meta?.resultId) return h('div', { className: 'n2s-toolcard n2s-stepinfo' }, toolDetails(title, toolText(block)))
         const content = h(React.Fragment, null,
           state === 'loading' && h('span', { className: 'n2s-spin n2s-muted' }),
-          state === 'expired' && h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-muted n2s-grow' }, [meta?.title || title, scopeSummary(t, recordScope(meta)), t('result.expired')].filter(Boolean).join(' · ')),
-            h('button', { type: 'button', className: 'n2s-btn small', onClick: () => load(true) }, t('result.rerun'))),
+          state === 'expired' && h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-muted n2s-grow' }, [meta?.title || title, scopeSummary(t, recordScope(meta)), t(logs ? 'logs.expired' : 'result.expired')].filter(Boolean).join(' · ')),
+            !logs && h('button', { type: 'button', className: 'n2s-btn small', onClick: () => load(true) }, t('result.rerun'))),
           state === 'error' && h('div', { className: 'n2s-notice err' }, result?.error),
-          state === 'ok' && result && h(ResultView, {
+          state === 'ok' && result && (logs ? h(WorkspaceDetail, { t, result, entry: { title: result.title || title, name: result.datasourceName, sessionId: props.sessionId } }) : h(ResultView, {
             result, t, compact: true, question,
             onFeedback: {
               sessionId: props.sessionId,
               down: (comment) => props.inputActions?.setDraft?.(fmt(t, 'fb.followup', { title: result.title || t('tool.query'), comment: comment || t('fb.followupDefault') })),
             },
-          }))
+          })))
         if (compact) {
           const item = state === 'ok' ? result : meta
-          const name = item.title || args.title || item.columns?.map(c => c.name).join(' · ') || title
+          const name = item.title || args.title || (logs ? title : item.columns?.map(c => c.name).join(' · ')) || title
           const scope = recordScope(item) ?? recordScope(meta)
+          const scalar = item.resultId === meta.resultId ? meta.scalar
+            : item.rows?.length === 1 && item.columns?.length === 1 && item.columns[0].kind === 'number' && !item.columns[0].masked && Number.isFinite(item.rows[0][0]) ? item.rows[0][0] : undefined
+          const example = item.logExample
           const toggle = t(expanded ? 'ws.collapse' : 'ws.expand')
           const summary = h(React.Fragment, null, Icon.check(),
             h('span', { className: 'n2s-summary-status' }, t('ws.done')),
             h('strong', { className: 'n2s-ellipsis', title: [name, scopeSummary(t, scope)].filter(Boolean).join(' · ') }, [name, scopePath(scope)].filter(Boolean).join(' · ')),
-            item.rowCount != null && h('span', null, fmt(t, 'result.rows', { count: item.rowCount }), item.truncated ? t('result.truncated') : ''),
+            scalar != null ? h('b', null, formatNumber(scalar)) : item.rowCount != null && h('span', null, logs ? fmt(t, 'logs.rows', { n: item.rowCount }) : fmt(t, 'result.rows', { count: item.rowCount }), !logs && item.truncated ? t('result.truncated') : ''),
             item.elapsedMs != null && h('span', { className: 'n2s-summary-time' }, `${item.elapsedMs} ms`))
           return h('div', { className: 'n2s-toolcard n2s-summary' },
             h('div', { className: 'n2s-summary-line' },
               h(ResultLauncher, { t, result: item, sessionId: props.sessionId, summary }),
               h(ShareButton, { t, items: [item] }),
               h('button', { type: 'button', className: 'n2s-iconbtn', 'aria-label': toggle, title: toggle, 'aria-expanded': expanded, onClick: () => setExpanded(v => !v) }, Icon.chev(14))),
-            expanded ? content : h(FreshnessResultPanel, { t, result: item }))
+            !expanded && example && h('div', { className: 'n2s-small n2s-muted' }, `${example.keywords} · ${logInterval(example.from, example.to)}`),
+            expanded ? content : !logs && h(FreshnessResultPanel, { t, result: item }))
         }
         return h('div', { className: intermediate ? 'n2s-toolcard n2s-stepinfo' : 'n2s-toolcard' },
           intermediate ? h('details', { onToggle: e => setExpanded(e.currentTarget.open) },

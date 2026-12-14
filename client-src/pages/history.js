@@ -68,14 +68,14 @@
             isOpen && h('div', { className: 'n2s-hist-detail' },
               r.error && h('div', { className: `n2s-notice ${r.status === 'blocked' ? 'warn' : 'err'}` }, r.error),
               scopeLabel && h('code', { className: 'n2s-small', style: { overflowWrap: 'anywhere' } }, scopeLabel),
-              h('div', { style: { position: 'relative' } },
+              !r.logSearch && h('div', { style: { position: 'relative' } },
                 h('pre', { className: 'n2s-code', style: { maxHeight: 220, paddingRight: 44 } }, prettySql(r.sql)),
                 h('button', { type: 'button', className: 'n2s-iconbtn', style: { position: 'absolute', top: 6, right: 6 }, title: t('result.copy'), 'aria-label': t('result.copy'), onClick: () => navigator.clipboard?.writeText(r.sql) }, Icon.copy(14))),
               h('div', { className: 'n2s-row' },
                 h('span', { className: 'n2s-faint n2s-small n2s-grow' }, new Date(r.at).toLocaleString(uiLocale())),
                 r.resultId && h(ResultLauncher, { t, result: r, sessionId: r.sessionId }),
                 r.sessionId && h('button', { type: 'button', className: 'n2s-btn small ghost', onClick: () => onOpenSession(r.sessionId) }, Icon.external(13), t('hist.openSession')),
-                h('button', {
+                !r.logSearch && h('button', {
                   type: 'button', className: 'n2s-btn small',
                   onClick: async () => {
                     setRerun({ id: r.id, busy: true })

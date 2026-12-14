@@ -221,6 +221,7 @@ export const methods = {
   /** A previous result of this session usable by `actor` → its reusable definition. */
   chatSourceFromResult(sessionId, resultId, actor) {
     const r = this.lookupResult(resultId)
+    if (r?.logSearch) throw new UserError('nl2sql/invalid', '日志样本无法直接订阅，请使用统计查询结果')
     if (!r) throw new UserError('nl2sql/result-expired', `结果 ${resultId} 已过期，请重新查询后再订阅`)
     const ofSession = this.records.list('history', { ref: r.datasourceId, since: (r.createdAt ?? 0) - 60000, limit: 5, filter: h => h.resultId === resultId })
     if (ofSession.length && !ofSession.some(h => h.sessionId === sessionId)) throw new UserError('nl2sql/access-denied', '只能订阅本聊天中查询过的结果')

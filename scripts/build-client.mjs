@@ -34,6 +34,7 @@ export const SECTIONS = [
   'pages/er-graph.js',
   'pages/knowledge.js',
   'pages/result-rows.js',
+  'pages/log-search.js',
   'pages/result-charts.js',
   'pages/results.js',
   'pages/history.js',

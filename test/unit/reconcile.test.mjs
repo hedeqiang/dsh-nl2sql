@@ -58,6 +58,8 @@ await test('compareResults: matched, only-left/right, mismatches, totals, tables
   assert.equal(s.consistent, 1)
   assert.ok(Math.abs(s.matchRate - 1 / 5) < 1e-9)
   assert.ok(Math.abs(s.keyMatchRate - 3 / 5) < 1e-9)
+  assert.equal(s.leftKeyCoverage, 3 / 4)
+  assert.equal(s.rightKeyCoverage, 3 / 4)
   const mm = out.tables.mismatches
   assert.deepEqual(mm.columns.map(c => c.name), ['id', 'amount/amt [A]', 'amount/amt [B]', 'amount/amt 差值', 'status/state [A]', 'status/state [B]', '差异列'])
   assert.deepEqual(mm.rows[0], [2, 20, 21, -1, 'ok', 'ok', 'amount/amt'])

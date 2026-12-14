@@ -145,6 +145,7 @@ export const methods = {
             const rows = await driver.sampleColumn(t.name, c.name)
             c.distinct = rows.length > 12 ? '>12' : rows.length
             c.values = rows.slice(0, 12)
+            c.sampledAt = Date.now()
           } catch {}
         }
       })
@@ -271,6 +272,7 @@ export const methods = {
   schemaForModel(schema, ds, tableNames, { question } = {}) {
     const settings = this.settingsFor(ds)
     const lines = []
+    if (ds.type === 'sls') lines.push('SLS SQL lists indexed fields only. For log bodies (content/message/log), error templates and keyword combinations, use nl2sql_logs. It reads a bounded sample of original records without requiring a content SQL index. Prefer __tag__:_pod_name_ over _pod_name_ when the latter is empty.')
     if (!tableNames || tableNames.length === 0) {
       const dialect = DIALECTS[ds.type ?? 'mysql']
       lines.push(`${ds.type === 'elasticsearch' ? 'index pattern' : 'database'}: ${schema.database} (${dialect.label} ${schema.version ?? '?'}; write SQL in the ${dialect.sqlName} dialect), ${schema.tables.length} ${ds.type === 'elasticsearch' ? 'indices' : 'tables'}, analyzed ${new Date(schema.analyzedAt).toISOString()}`)
@@ -348,7 +350,8 @@ export const methods = {
         const note = notes[`${t.name}.${c.name}`]
         let line = `- ${c.name} ${c.columnType}${c.nullable ? '' : ' NOT NULL'}${c.key ? ` ${c.key}` : ''}${c.roles.length ? ` [${c.roles.join(',')}]` : ''}${c.comment ? ` — ${c.comment}` : ''}${note ? ` (note: ${note})` : ''}`
         if (c.values && settings.sampleMode !== 'off' && !(settings.maskSensitive && c.roles.includes('sensitive'))) {
-          line += ` values: ${c.values.map(v => `${JSON.stringify(v.value)}(${v.count})`).join(', ')}${c.distinct === '>12' ? ', …' : ''}`
+          const date = c.sampledAt ? new Date(c.sampledAt).toISOString().slice(0, 10) : 'date unknown'
+          line += ` sample (${date}, not live counts) values: ${c.values.map(v => `${JSON.stringify(v.value)}(${v.count})`).join(', ')}${c.distinct === '>12' ? ', …' : ''}`
         }
         block.push(line)
       }

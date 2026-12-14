@@ -23,30 +23,26 @@
       }, [sessionId, reload])
     }
 
-    function ComposerResults({ t, sessionId, datasources, preset }) {
+    function ComposerResults({ t, sessionId, datasources }) {
       const [open, setOpen] = useState(false)
       const count = useAsync(async () => {
-        const rows = await call('listHistory', { sessionId, resultsOnly: true, status: 'ok', limit: 1000, compact: true })
+        const rows = await call('listHistory', { sessionId, resultsOnly: true, status: 'ok', limit: 1000, compact: true }, AbortSignal.timeout(10000))
         const n = rows.filter(r => r.sessionId === sessionId && r.resultId).length
         return n >= 1000 ? '1000+' : n
       }, [sessionId])
       useResultUpdates(sessionId, count.reload)
-      // The first query can bind a regular conversation after its composer mounted.
-      useEffect(() => {
-        if (count.value && !preset && !sessionInfoCache.get()[sessionId]?.boundDatasourceId) loadSessionInfo(sessionId)
-      }, [count.value, preset, sessionId])
-      if (!preset && !count.value && !open) return null
+      if (count.value == null && !count.error && !open) return null
       const label = count.error ? t('ws.retry') : fmt(t, 'ws.count', { n: count.value ?? 0 })
       return h(React.Fragment, null,
         h('button', { type: 'button', className: 'n2s-composer n2s-composer-results', title: label, 'aria-label': label,
           'aria-haspopup': 'dialog', 'aria-expanded': open, disabled: !count.value && !count.error,
           onClick: () => count.error ? count.reload() : setOpen(true) },
-          Icon.table(14), h('span', null, t('tab.results')), h('b', { 'aria-live': 'polite' }, count.error ? '!' : count.value ?? '…')),
+          Icon.table(14), h('span', null, t('tab.results')), h('b', { 'aria-live': 'polite' }, count.error ? '!' : count.value)),
         open && h(ResultDialog, { t, sessionId, datasources, onClose: () => setOpen(false) }))
     }
 
     function makeComposerControl(ctx) {
-      return function Nl2SqlComposerControl({ sessionId }) {
+      function DataComposer({ sessionId, livePreset }) {
         const t = useMemo(() => ctx.locale.bind(NS), [])
         setUiLang(useSyncExternalStore(ctx.locale.subscribe.bind(ctx.locale), () => ctx.locale.getSnapshot(), () => ctx.locale.getSnapshot()))
         const info = useSyncExternalStore(sessionInfoCache.subscribe, () => sessionInfoCache.get()[sessionId], () => sessionInfoCache.get()[sessionId])
@@ -64,7 +60,8 @@
             if (fresh) {
               // A session already bound to a data source, or running another preset, is not ours.
               const info = await call('sessionInfo', { sessionId }).catch(() => null)
-              const candidate = info && !info.boundDatasourceId && (info.preset === PRESET || info.preset === null || info.preset === undefined)
+              if (cancelled) return
+              const candidate = info && !info.boundDatasourceId && (livePreset || info.preset === PRESET)
               const pending = candidate ? claimPendingAsk(sessionId) : null
               if (pending) {
                 const { datasourceId } = pending
@@ -79,7 +76,6 @@
             }
             if (!cancelled) await loadSessionInfo(sessionId)
           })()
-          if (!store.get().loaded) refreshDatasources()
           const onScopeChange = event => {
             if (event.detail?.sessionId === sessionId) loadSessionInfo(sessionId)
           }
@@ -95,8 +91,12 @@
           menu.current?.querySelector('button')?.focus()
           return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey) }
         }, [open])
-        if (!info || !sessionId) return null
-        const results = h(ComposerResults, { key: sessionId, t, sessionId, datasources, preset: info.preset === PRESET })
+        const active = Boolean(sessionId && info && (livePreset || info.preset === PRESET))
+        useEffect(() => {
+          if (active && !store.get().loaded) refreshDatasources()
+        }, [active, sessionId])
+        if (!active) return null
+        const results = h(ComposerResults, { key: sessionId, t, sessionId, datasources })
         const current = datasources.find(d => d.id === info.datasourceId)
         const updateScope = async target => {
           const payload = { sessionId, datasourceId: current.id }
@@ -105,11 +105,10 @@
             : await call('setQueryScope', { ...payload, queryScope: target })
           sessionInfoCache.set({ [sessionId]: next })
         }
-        const picker = current && (info.preset === PRESET || info.boundDatasourceId === current.id) && h(QueryScopePicker, {
+        const picker = current && h(QueryScopePicker, {
           key: `${sessionId}:${current.id}`, t, ds: current, sessionId, scope: recordScope(info),
           onApply: updateScope, onClear: () => updateScope(null),
         })
-        if (info.preset !== PRESET) return h(React.Fragment, null, picker, results)
         const rect = anchor.current?.getBoundingClientRect()
         return h(React.Fragment, null,
           h('button', { ref: anchor, type: 'button', className: 'n2s-composer', title: t('composer.title'), 'aria-haspopup': 'menu', 'aria-expanded': open, onClick: () => setOpen(v => !v) },
@@ -128,5 +127,15 @@
               await loadSessionInfo(sessionId)
             },
           }, h('span', { className: 'check' }, ds.id === info.datasourceId ? Icon.check() : null), h('span', { className: 'n2s-grow n2s-ellipsis' }, ds.name), h('span', { className: 'n2s-muted n2s-small n2s-ellipsis' }, typeLabel(t, ds.type || 'mysql'))))), document.body))
+      }
+      function LiveComposer({ sessionId, useSessions }) {
+        const preset = useSessions(state => state.byId[sessionId]?.projectionValues?.agentPreset)
+        return preset === PRESET ? h(DataComposer, { key: sessionId, sessionId, livePreset: true }) : null
+      }
+      return function Nl2SqlComposerControl({ sessionId, useSessions }) {
+        if (!sessionId) return null
+        // New sessions can change preset without changing their id. Do not even
+        // mount data hooks during selection or in an unrelated conversation.
+        return useSessions ? h(LiveComposer, { sessionId, useSessions }) : h(DataComposer, { key: sessionId, sessionId })
       }
     }

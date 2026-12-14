@@ -63,7 +63,8 @@ export const methods = {
     const slsScope = item.slsScope ?? saved?.slsScope
     const queryScope = item.queryScope ?? saved?.queryScope ?? slsScope
     return { resultId: item.resultId, sessionId, datasourceId, datasourceName: item.datasourceName || saved?.datasourceName || ds?.name,
-      title: item.title?.trim() || saved?.title, sql: item.sql || saved?.sql, rows: item.rowCount ?? saved?.rowCount,
+      title: item.title?.trim() || saved?.title, sql: item.sql ?? saved?.sql, rows: item.rowCount ?? saved?.rowCount,
+      ...(item.logSearch || saved?.logSearch ? { logSearch: true } : {}),
       at: item.createdAt ?? saved?.createdAt, source: 'agent', queryScope, ...(slsScope ? { slsScope, logstore: slsScope.logstore } : {}),
       fields: columns.map(c => typeof c === 'string' ? c : c?.name).filter(Boolean) }
   },
@@ -76,7 +77,8 @@ export const methods = {
 
   async replyAttachments(sessionId, messageId) {
     const items = await this.replyResults({ sessionId, messageId })
-    return items.map(r => this.lookupResult(r.resultId)).filter(Boolean)
+    // Log samples must be explicitly selected for sharing from Results.
+    return items.map(r => this.lookupResult(r.resultId)).filter(r => r && !r.logSearch)
   },
 
   async sendAssistantMessage({ channelId, sessionId, messageId, title, withResults = true }) {

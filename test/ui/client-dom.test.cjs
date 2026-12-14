@@ -595,6 +595,20 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     } finally { await act(async () => root.unmount()); tv.remove(); Object.assign(responses, saved) }
   })
 
+  await test('ordinary new conversation does not load data sources or query counts', async () => {
+    const saved = responses.sessionInfo
+    responses.sessionInfo = { preset: 'general', datasourceId: 'd1' }
+    const el = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(el)
+    const start = rpcCalls.length
+    try {
+      await act(async () => root.render(React.createElement(regs['conversation.input.left:nl2sql-datasource'], { sessionId: 'empty-general' })))
+      await settle(90)
+      assert.equal(el.textContent, '')
+      assert.ok(!rpcCalls.slice(start).some(c => ['listHistory', 'listDatasources'].includes(c.method)))
+    } finally { await act(async () => root.unmount()); el.remove(); responses.sessionInfo = saved }
+  })
+
   await test('composer: query count follows session, opens results, updates without fetching rows', async () => {
     const saved = responses.listHistory
     responses.listHistory = [{ ...saved[0], resultId: 'r-other', sessionId: 'other' }]

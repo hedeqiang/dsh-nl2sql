@@ -31,7 +31,7 @@
       const x = dimensions.find(f => f.name === choice.x) ?? dimensions[0]
       const metric = metrics.find(f => f.name === choice.y) ?? metrics[0]
       const multi = metrics.length > 1 && metrics.length <= 4
-      if (rows.length === 1) {
+      if (rows.length === 1 && !(x?.time && result.minuteSeries?.minutes > 1)) {
         const y = choice.y && choice.y !== '*' ? [metric.name] : metrics.map(f => f.name)
         return { type: 'kpi', types: ['kpi'], chart: { type: 'kpi', y }, data: result, all: metrics.length > 1, y: y.length === 1 ? y[0] : '*' }
       }

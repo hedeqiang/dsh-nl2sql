@@ -7,10 +7,27 @@ import { FilterInjectionError, applyFilters, normalizeFilters } from '../filters
 import { analyzeIdentifiers, checkAccess, columnHidden, columnMasked, filterSchema, policyActive, referencedTables, resultColumnPolicy } from '../policy.js'
 import { admitSql, prepareSql, stripSql } from '../sql-guard.js'
 import { checkScopeSql } from './scope-sql.js'
+import { slsMinuteSeries } from './sls-minutes.js'
 import { cacheKey } from '../store.js'
 import { createHash } from 'node:crypto'
 import { writeXlsx } from '../xlsx.js'
 import { RESULT_CACHE_LIMIT, SENSITIVE_NAME, parseValueLabels, SENSITIVE_RULES_VERSION, isCredentialToken, UserError, callContext, columnKind, fillChartHint, fmtNum, maskValue, newId, normalizeChart, suggestChart, summarize } from './shared.js'
+
+// Only offer a native search when every predicate can be carried over exactly.
+function slsTextCount(sql) {
+  const parsed = parseSelect(sql, { dialect: 'sls' })
+  if (!parsed?.where || parsed.groupBy || parsed.having || parsed.select.length !== 1 || !/^count\s*\(\s*\*\s*\)$/i.test(parsed.select[0].expr)) return
+  let from, to, keywords
+  for (const term of parsed.where.trim().split(/\s+and\s+/i)) {
+    const time = term.match(/^"?__time__"?\s*(>=|<)\s*(\d{9,10})$/i)
+    const word = term.match(/^"?__line__"?\s*=\s*'(error|erro|warn|info|debug|fatal|trace)'$/i)
+    if (time?.[1] === '>=' && from == null) from = Number(time[2])
+    else if (time?.[1] === '<' && to == null) to = Number(time[2])
+    else if (word && !keywords) keywords = word[1]
+    else return
+  }
+  if (keywords && from < to && to - from <= 30 * 86400) return { from, to, keywords, level: '' }
+}
 
 export const methods = {
   checkIndexScope(ds, sql, schema, actor) {
@@ -192,10 +209,15 @@ export const methods = {
       const labels = sensitive.has(i) ? null : labelsOf(f)
       return { name: f.name, kind: columnKind(f, cells, i), ...(sensitive.has(i) ? { masked: true } : {}), ...(labels ? { labels } : {}) }
     })
-    const suggested = suggestChart(columns, cells)
+    const minuteSeries = dialect === 'sls' && !truncated && !colPolicy.drop.size ? slsMinuteSeries(admitted.sql, cells, columns) : undefined
+    const suggested = minuteSeries && minuteSeries.minutes > 1 && cells.length
+      ? { type: 'line', x: columns[0].name, y: [columns[1].name] } : suggestChart(columns, cells)
     const resultId = newId('r')
+    const logExample = dialect === 'sls' && !rowRules.length && !policyActive(policy) && actor?.role !== 'viewer' ? slsTextCount(admitted.sql) : undefined
     const result = {
       resultId,
+      ...(logExample ? { logExample } : {}),
+      ...(minuteSeries ? { minuteSeries } : {}),
       datasourceId: ds.id,
       datasourceName: ds.name,
       ...this.scopeFields(ds),
@@ -221,11 +243,12 @@ export const methods = {
     return result
   },
 
-  audit({ ds, sessionId, source, sql, title, status, error, rows, elapsedMs, resultId, cached, actor }) {
+  audit({ ds, sessionId, source, sql, title, status, error, rows, elapsedMs, resultId, cached, actor, logSearch }) {
     const who = actor ?? (sessionId ? this.state.sessionActors?.[sessionId] : undefined)
     this.records.put('history', {
       id: newId('h'), at: Date.now(), datasourceId: ds.id, datasourceName: ds.name, sessionId: sessionId ?? null,
       source: source ?? 'ui', title: title ? String(title).slice(0, 120) : '', sql, status,
+      ...(logSearch ? { logSearch: true } : {}),
       ...this.scopeFields(ds),
       ...(resultId ? { fields: this.results.get(resultId)?.columns.map(c => c.name), logstore: ds.logstore } : {}),
       ...(cached ? { cached: true } : {}),
@@ -293,6 +316,7 @@ export const methods = {
    */
   assertResultAccess(r, actor) {
     if (!actor || actor.kind === 'owner') return
+    if (r.logSearch) this.assertLogSearchAccess(this.originalDatasource(r), actor)
     if (r.reconcileSources) {
       for (const source of r.reconcileSources) this.assertResultAccess(source, actor)
       return
@@ -356,7 +380,11 @@ export const methods = {
     }
     // Tell the model what it can see, so it does not state numbers it was never given.
     if (settings.resultToModel === 'summary') {
-      view.summary = summarize(result.columns, result.rows, { x: result.chart?.x })
+      view.summary = summarize(result.columns, result.minuteSeries?.timeline ?? result.rows, { x: result.chart?.x })
+      if (result.rowCount === 1 && result.columns.every(c => c.kind === 'number' && !c.masked)) {
+        view.summary = result.columns.map((c, i) => ({ name: c.name, value: result.rows[0][i] }))
+      }
+      if (result.logExample) view.logSearchHint = { ...result.logExample, tool: 'nl2sql_logs', note: 'Full-text matches only. Use these Unix second bounds for examples. __line__ is a search predicate, not readable log content.' }
       if (result.rowCount > 1) view.note = 'Rows are withheld by the privacy setting; only per-column statistics are shown (first/last/change in time or result order, maxAt/minAt = label of the max/min row). State only figures given here; for any other specific value, say it is in the chart/table or run a narrower aggregate query.'
     }
     if (settings.resultToModel === 'rows') {
@@ -364,6 +392,11 @@ export const methods = {
       if (result.rowCount > view.rows.length) view.note = `Only the first ${view.rows.length} of ${result.rowCount} rows are shown; do not describe rows you cannot see — aggregate in SQL instead.`
     }
     if (settings.resultToModel === 'none') view.note = 'The privacy setting withholds all values; you see only columns and the row count. Do not state any figures — describe what the result shows and point the user to the chart/table.'
+    if (result.minuteSeries && settings.resultToModel !== 'none') {
+      const { timeline, ...interval } = result.minuteSeries
+      view.minuteCounts = interval
+      view.note = `${view.note ?? ''} Full-interval averages include minutes with no matching logs as zero. Raw rowCount excludes these minutes. A missing log does not establish an outage.`.trim()
+    }
     view.privacy = settings.resultToModel
     return view
   },

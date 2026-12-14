@@ -27,7 +27,7 @@
         for (const kind of ['datasource', 'schema', 'knowledge', 'sls', 'scope']) {
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({ name: 'tool.call.toolview', key: `nl2sql_${kind}`, locale: NS }, makeContextToolView(ctx, kind)))
         }
-        for (const kind of ['metric', 'drill']) {
+        for (const kind of ['metric', 'drill', 'logs']) {
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({ name: 'tool.call.toolview', key: `nl2sql_${kind}`, locale: NS }, makeToolView(ctx, kind)))
         }
         for (const v of extend.toolViews) ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({ name: 'tool.call.toolview', key: v.key, locale: NS }, v.make(ctx)))

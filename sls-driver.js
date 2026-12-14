@@ -171,6 +171,55 @@ export class SlsDriver {
     return { ...admitted, select: parsed.select }
   }
 
+  // Search-only requests return original fields absent from GetIndex. A separate
+  // histogram supplies full-text counts, never inferred from the page length.
+  async searchLogs({ query, from, to, limit, timeoutMs, signal }) {
+    if (!query || /[|\r\n\0]/.test(query) || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+      throw new DriverError('sls/search', '日志检索只支持关键词，不允许 SQL 或管道')
+    }
+    const bounds = { from, to, query }
+    const deadline = Date.now() + timeoutMs
+    const histogram = request(runtime => this.client.getHistogramsWithOptions(this.project, this.logstore,
+      new this.sdk.GetHistogramsRequest(bounds), {}, runtime), Math.min(timeoutMs, 5000), signal)
+      .then(buckets => {
+        if (!Array.isArray(buckets) || !buckets.length) return null
+        let cursor = from, total = 0
+        const trend = []
+        for (const b of [...buckets].sort((a, b) => a.from - b.from)) {
+          if (b.progress !== 'Complete' || !Number.isSafeInteger(b.count) || b.count < 0 || b.from !== cursor || !(b.to > b.from)) return null
+          cursor = b.to
+          total += b.count
+          trend.push({ from: b.from, to: b.to, count: b.count })
+        }
+        return cursor === to && Number.isSafeInteger(total) ? { total, trend } : null
+      }).catch(() => null)
+    // Complete applies to one page. Some SLS endpoints cap raw pages at 100.
+    const records = []
+    while (records.length < limit) {
+      const line = Math.min(100, limit - records.length)
+      const req = new this.sdk.GetLogsV2Request({ ...bounds, line, offset: records.length, reverse: true, powerSql: false })
+      let page
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) throw new DriverError('query/timeout', 'SLS 请求超时')
+        const body = await request(runtime => this.client.getLogsV2WithOptions(this.project, this.logstore, req, {}, runtime), remaining, signal)
+        if (body?.meta?.progress === 'Complete') {
+          if (body.meta.hasSQL || !Array.isArray(body.data)) throw new DriverError('sls/result', 'SLS 未返回原始日志记录')
+          page = body.data.slice(0, line)
+          break
+        }
+        if (body?.meta?.progress !== 'Incomplete') break
+      }
+      if (!page) throw new DriverError('sls/incomplete', 'SLS 日志检索结果不完整，请缩小时间范围后重试')
+      records.push(...page)
+      if (page.length < line) break
+    }
+    const counts = await histogram
+    if (signal?.aborted) throw new DriverError('query/cancelled', '查询已取消')
+    const valid = counts && counts.total >= records.length
+    return { records, matched: valid ? counts.total : null, trend: valid ? counts.trend : [] }
+  }
+
   async query(sql, { timeoutMs, maxRows, signal, minutes = this.lookbackMinutes }) {
     const admitted = this.checkSql(sql)
     const prepared = prepareSql(admitted, { dialect, maxRows })

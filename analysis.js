@@ -552,7 +552,8 @@ const toNum = (v) => {
   const n = typeof v === 'number' ? v : Number(v)
   return Number.isFinite(n) ? n : 0
 }
-const ratio = (a, b) => (b === 0 ? null : a / b)
+// An unchanged group in a declining total has zero share, not IEEE -0.
+const ratio = (a, b) => (b === 0 ? null : a === 0 ? 0 : a / b)
 
 /**
  * Attribute the change of a measure across one dimension.
