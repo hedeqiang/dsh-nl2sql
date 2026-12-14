@@ -4,8 +4,50 @@
       { id: 'mysql', label: 'MySQL', port: 3306 },
       { id: 'postgres', label: 'PostgreSQL', port: 5432 },
       { id: 'elasticsearch', label: 'Elasticsearch', port: 9200 },
+      { id: 'sls', label: 'SLS', port: 443 },
     ]
     const TYPE_LABEL = { ...Object.fromEntries(DS_TYPES.map(x => [x.id, x.label])), sqlite: 'SQLite' }
+
+    function SlsFields({ t, form, setForm, busy, setBusy, setError, setTest, field }) {
+      const [lists, setLists] = useState({})
+      useEffect(() => { setLists({}) }, [form.host, form.accessKeyId, form.accessKeySecret])
+      const load = async (key) => {
+        setBusy(true); setError(null)
+        try {
+          const { id, host, database, accessKeyId, accessKeySecret } = form
+          const names = await call('listSlsResources', { id, host, accessKeyId, accessKeySecret, database: key === 'logstore' ? database : undefined })
+          setLists(prev => ({ ...prev, [key]: names }))
+        } catch (e) { setError(e.message) }
+        finally { setBusy(false) }
+      }
+      const resource = (key, label) => {
+        const id = `n2s-sls-${key}`
+        const names = lists[key]
+        const project = key === 'database'
+        return h('div', { className: 'n2s-field' },
+          h('label', { htmlFor: id }, label),
+          h('div', { className: 'n2s-row' },
+            h('input', { className: 'n2s-input', id, list: id + '-options', autoComplete: 'off', spellCheck: false, disabled: busy,
+              value: form[key] ?? '', placeholder: names ? fmt(t, 'ds.slsOptions', { count: names.length }) : t('ds.slsManual'),
+              onChange: e => {
+                const value = e.target.value
+                setTest(null)
+                if (project) setLists(prev => ({ database: prev.database }))
+                setForm(f => ({ ...f, [key]: value, ...(project ? { logstore: '' } : {}) }))
+              } }),
+            h('datalist', { id: id + '-options' }, (names ?? []).map(name => h('option', { key: name, value: name }))),
+            h('button', { type: 'button', className: 'n2s-btn', disabled: busy || (!project && !form.database), onClick: () => load(key) }, t('ds.slsLoad'))))
+      }
+      const secret = { type: 'password', placeholder: form.hasAccessKey ? t('ds.slsKeep') : '' }
+      return h(React.Fragment, null,
+        field('host', t('ds.slsEndpoint')),
+        field('accessKeyId', 'AccessKey ID', secret),
+        field('accessKeySecret', 'AccessKey Secret', secret),
+        resource('database', 'Project'),
+        resource('logstore', 'Logstore'),
+        field('lookbackMinutes', t('ds.slsMinutes'), { type: 'number' }),
+        h('div', { className: 'n2s-muted n2s-small', style: { alignSelf: 'center' } }, t('ds.slsHint')))
+    }
 
     function DatasourceForm({ t, initial, onDone, onCancel }) {
       const [form, setForm] = useState(() => {
@@ -20,11 +62,33 @@
       const [test, setTest] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(null)
-      const set = (k) => (e) => setForm(f => ({ ...f, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }))
-      const setSsh = (k) => (e) => setForm(f => ({ ...f, ssh: { ...f.ssh, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value } }))
+      const set = (k) => (e) => {
+        const value = e.target.type === 'checkbox' ? e.target.checked : e.target.value
+        setTest(null)
+        setForm(f => ({ ...f, [k]: value }))
+      }
+      const setSsh = (k) => e => {
+        const value = e.target.type === 'checkbox' ? e.target.checked : e.target.value
+        setTest(null)
+        setForm(f => ({ ...f, ssh: { ...f.ssh, [k]: value } }))
+      }
       const setPrivacy = (k, v) => setForm(f => ({ ...f, privacy: { ...f.privacy, [k]: v } }))
-      const changeType = (type) => setForm(f => ({ ...f, type, port: DS_TYPES.find(x => x.id === type).port, database: type === 'elasticsearch' && !f.database ? '*' : f.database }))
+      const changeType = (type) => {
+        if (type === form.type) return
+        setTest(null); setError(null)
+        // Only the label, description and privacy preferences belong to all engines.
+        setForm(f => ({
+          type, name: f.name, description: f.description, privacy: f.privacy, privacyOn: f.privacyOn,
+          host: type === 'sls' ? 'cn-hongkong.log.aliyuncs.com' : '127.0.0.1',
+          port: DS_TYPES.find(x => x.id === type).port,
+          database: type === 'elasticsearch' ? '*' : '', ssl: type === 'sls',
+          ...(type === 'sls' ? { lookbackMinutes: 60 } : { user: '', password: '' }),
+          ...(type === 'mysql' ? { charset: 'utf8mb4' } : {}),
+          ssh: { enabled: false, host: '', port: 22, user: '', auth: 'password' },
+        }))
+      }
       const isEs = form.type === 'elasticsearch'
+      const isSls = form.type === 'sls'
       const payload = () => {
         const { privacyOn, privacy, ssh, ...rest } = form
         return {
@@ -51,27 +115,28 @@
       }
       const input = (value, onChange, props = {}) => props.textarea
         ? h('textarea', { className: `n2s-textarea ${props.mono ? 'n2s-mono' : ''}`, value: value ?? '', onChange, placeholder: props.placeholder, spellCheck: false })
-        : h('input', { className: 'n2s-input', value: value ?? '', onChange, type: props.type ?? 'text', placeholder: props.placeholder, autoComplete: 'off', spellCheck: false })
+        : h('input', { className: 'n2s-input', value: value ?? '', onChange, type: props.type ?? 'text', placeholder: props.placeholder, disabled: busy, autoComplete: 'off', spellCheck: false })
       const field = (key, label, props = {}) => h('label', { className: `n2s-field ${props.full ? 'full' : ''}` }, h('span', null, label), input(form[key], set(key), props))
       const sshField = (key, label, props = {}) => h('label', { className: `n2s-field ${props.full ? 'full' : ''}` }, h('span', null, label), input(form.ssh[key], setSsh(key), props))
       const radio = (key, values, prefix) => h('div', { style: { display: 'grid', gap: 4 } }, values.map(v => h('label', { key: v, className: 'n2s-check' },
         h('input', { type: 'radio', name: `ds-${key}`, checked: form.privacy[key] === v, onChange: () => setPrivacy(key, v) }), t(`settings.${prefix}.${v}`))))
       return h('div', { className: 'n2s-card' },
         h('div', { className: 'n2s-field', style: { marginBottom: 14 } }, h('span', null, t('ds.type')),
-          h('div', { className: 'n2s-seg', role: 'radiogroup' }, DS_TYPES.map(x => h('button', { key: x.id, type: 'button', role: 'radio', 'aria-checked': form.type === x.id, 'aria-pressed': form.type === x.id, disabled: Boolean(initial?.id) && initial.type !== x.id, onClick: () => changeType(x.id) }, x.label)))),
+          h('div', { className: 'n2s-seg n2s-engines', role: 'radiogroup', 'aria-label': t('ds.type') }, DS_TYPES.map(x => h('button', { key: x.id, type: 'button', role: 'radio', 'aria-checked': form.type === x.id, 'aria-pressed': form.type === x.id, disabled: busy || Boolean(initial?.id) && initial.type !== x.id, onClick: () => changeType(x.id) }, x.id === 'sls' ? t('type.sls') : x.label)))),
         h('div', { className: 'n2s-form' },
           field('name', t('ds.name'), { placeholder: t('ph.dsName') }),
-          field('database', isEs ? t('ds.indexPattern') : t('ds.database'), { placeholder: isEs ? 'logs-*,orders' : '' }),
-          field('host', t('ds.host')),
-          field('port', t('ds.port'), { type: 'number' }),
-          field('user', isEs ? t('ds.userOptional') : t('ds.user')),
-          field('password', t('ds.password'), { type: 'password', placeholder: initial?.hasPassword ? t('ds.passwordKeep') : '' }),
+          isSls ? h(SlsFields, { t, form, setForm, busy, setBusy, setError, setTest, field }) : h(React.Fragment, null,
+            field('database', isEs ? t('ds.indexPattern') : t('ds.database'), { placeholder: isEs ? 'logs-*,orders' : '' }),
+            field('host', t('ds.host')),
+            field('port', t('ds.port'), { type: 'number' }),
+            field('user', isEs ? t('ds.userOptional') : t('ds.user')),
+            field('password', t('ds.password'), { type: 'password', placeholder: initial?.hasPassword ? t('ds.passwordKeep') : '' })),
           isEs && field('apiKey', t('ds.apiKey'), { type: 'password', placeholder: initial?.hasApiKey ? t('ds.passwordKeep') : t('ds.apiKeyHint'), full: true }),
           form.type === 'mysql' && field('charset', t('ds.charset')),
           form.type === 'postgres' && field('schemas', t('ds.schemas'), { placeholder: 'public,sales' }),
-          h('label', { className: 'n2s-check', style: { alignSelf: 'end', height: 34 } }, h('input', { type: 'checkbox', checked: Boolean(form.ssl), onChange: set('ssl') }), isEs ? t('ds.https') : t('ds.ssl')),
+          !isSls && h('label', { className: 'n2s-check', style: { alignSelf: 'end', height: 34 } }, h('input', { type: 'checkbox', checked: Boolean(form.ssl), onChange: set('ssl') }), isEs ? t('ds.https') : t('ds.ssl')),
           field('description', t('ds.description'), { textarea: true, full: true })),
-        h('details', { className: 'n2s-details', open: form.ssh.enabled },
+        !isSls && h('details', { className: 'n2s-details', open: form.ssh.enabled },
           h('summary', null, t('ds.sshTitle'), form.ssh.enabled ? h('span', { className: 'n2s-badge brand', style: { marginLeft: 8 } }, 'SSH') : null),
           h('label', { className: 'n2s-check', style: { margin: '8px 0' } }, h('input', { type: 'checkbox', checked: Boolean(form.ssh.enabled), onChange: setSsh('enabled') }), t('ds.sshEnable')),
           form.ssh.enabled && h('div', { className: 'n2s-form' },
@@ -96,7 +161,7 @@
               h('input', { className: 'n2s-input', type: 'number', min: 0, max: 500, value: form.privacy.modelRows, onChange: e => setPrivacy('modelRows', e.target.value) })),
             h('label', { className: 'n2s-check full' }, h('input', { type: 'checkbox', checked: Boolean(form.privacy.maskSensitive), onChange: e => setPrivacy('maskSensitive', e.target.checked) }), t('settings.maskSensitive')))),
         test && h('div', { className: `n2s-notice ${test.ok ? (test.readOnlyGrant === false ? 'warn' : 'ok') : 'err'}`, style: { marginTop: 12 } },
-          test.ok ? [fmt(t, 'ds.testOk', { version: test.version, tables: test.tableCount ?? '?', latency: test.latencyMs }), test.viaSsh ? t('ds.viaSsh') : '', ...(test.warnings ?? [])].filter(Boolean).join(' · ') : fmt(t, 'ds.testFail', { error: test.error })),
+          test.ok ? [connectionSummary(t, form.type, test), test.viaSsh ? t('ds.viaSsh') : '', ...(test.warnings ?? [])].filter(Boolean).join(' · ') : fmt(t, 'ds.testFail', { error: test.error })),
         error && h('div', { className: 'n2s-notice err', style: { marginTop: 12 } }, error),
         h('div', { className: 'n2s-row', style: { marginTop: 14, justifyContent: 'flex-end' } },
           h('button', { type: 'button', className: 'n2s-btn ghost', onClick: onCancel }, t('ds.cancel')),
@@ -113,7 +178,7 @@
 
     /** Monogram tile for a data source type. */
     function TypeTile({ type }) {
-      const map = { mysql: ['My', '#00758f'], postgres: ['Pg', '#336791'], elasticsearch: ['Es', '#f0a20b'], sqlite: ['CSV', '#16a34a'], lark_webhook: ['飞', '#3370ff'], lark_app: ['飞', '#3370ff'] }
+      const map = { mysql: ['My', '#00758f'], postgres: ['Pg', '#336791'], elasticsearch: ['Es', '#f0a20b'], sls: ['SLS', '#e85b10'], sqlite: ['CSV', '#16a34a'], lark_webhook: ['飞', '#3370ff'], lark_app: ['飞', '#3370ff'] }
       const [txt, color] = map[type] ?? ['DB', '#64748b']
       return h('span', { className: 'n2s-tile', style: { color, background: `color-mix(in srgb, ${color} 12%, transparent)` }, 'aria-hidden': true }, txt)
     }

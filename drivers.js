@@ -11,8 +11,8 @@
  *   close()
  *
  * Every driver executes statements read-only: MySQL and PostgreSQL inside a
- * READ ONLY transaction with a statement timeout, Elasticsearch through the
- * SQL API, which cannot write.
+ * READ ONLY transaction with a statement timeout, Elasticsearch and SLS
+ * through their query APIs.
  */
 import { createServer } from 'node:net'
 import mysql from 'mysql2/promise'
@@ -31,6 +31,7 @@ export const DIALECTS = {
   mysql: { label: 'MySQL', defaultPort: 3306, sqlName: 'MySQL' },
   postgres: { label: 'PostgreSQL', defaultPort: 5432, sqlName: 'PostgreSQL' },
   elasticsearch: { label: 'Elasticsearch', defaultPort: 9200, sqlName: 'Elasticsearch SQL' },
+  sls: { label: 'Alibaba Cloud SLS', defaultPort: 443, sqlName: 'SLS SQL' },
   sqlite: { label: '本地文件（CSV / Excel）', defaultPort: 0, sqlName: 'SQLite' },
 }
 
@@ -671,6 +672,10 @@ class ElasticsearchDriver {
  * @param {object} conf - data source record plus resolved secrets.
  */
 export async function createDriver(conf) {
+  if (conf.type === 'sls') {
+    const { SlsDriver } = await import('./sls-driver.js')
+    return new SlsDriver(conf)
+  }
   if (conf.type === 'sqlite') {
     const { SqliteDriver, useErrorClass } = await import('./sqlite-driver.js')
     useErrorClass(DriverError)

@@ -226,6 +226,7 @@ export const DIALECT_HINTS = {
   mysql: 'MySQL: quote identifiers with backticks; MySQL 5.7 has no CTE or window functions; respect ONLY_FULL_GROUP_BY; DATE_FORMAT/DATE() for time buckets.',
   postgres: 'PostgreSQL: quote identifiers with double quotes when they contain upper case or special characters; schema-qualified names appear as schema.table; use date_trunc(), to_char(), ::date casts, FILTER (WHERE ...), CTEs and window functions freely; ILIKE for case-insensitive match.',
   elasticsearch: 'Elasticsearch SQL: each index is a table (quote names containing - or * with double quotes); nested object fields use dot paths; text fields are not aggregatable — group/filter on keyword fields or the .keyword sub-field; no JOINs and no sub-selects in FROM; use HISTOGRAM(ts, INTERVAL 1 DAY) or DATE_TRUNC for time buckets; LIMIT is required for large indices; MATCH(field, \'text\') for full-text search.',
+  sls: `SLS SQL (Presto). Write one SELECT FROM "exact-logstore-name". No table alias, JOIN, subquery, comments or search pipeline. Double-quote field names and use single quotes for strings. __time__ is Unix seconds. Use from_unixtime(__time__) for timestamps. For the last 15 minutes use WHERE __time__ >= to_unixtime(now()) - 900 AND __time__ < to_unixtime(now()). For trends use date_format(from_unixtime(__time__), '%Y-%m-%d %H:%i') AS minute, count(*) AS n and GROUP BY 1 ORDER BY 1. Use WHERE __line__ = 'error' for full-text search only if __line__ is listed. Prefer aggregates to log details. For HTTP analysis, use valid HTTP codes as the denominator. Compare 2xx and 5xx rates and show the sample sizes. A log event is not a unique order, and an HTTP response alone does not establish the business outcome. Do not infer units for latency fields without documentation.`,
   sqlite: sqliteDialectHints,
 }
 
@@ -402,11 +403,50 @@ export function dayExpr(dialect, C) {
   return dialect === 'mysql' ? `DATE(${C})` : dialect === 'postgres' ? `date_trunc('day', ${C})::date` : dialect === 'sqlite' ? `date(${C})` : `HISTOGRAM(${C}, INTERVAL 1 DAY)`
 }
 
-export function overviewPlans(dialect, t, knowledge) {
+// Use only visible, analytics-enabled fields. A generic business status/code
+// is not necessarily HTTP. An ALB access log also has request_method.
+export function slsAnalytics(columns = []) {
+  const usable = columns.filter(c => c.analytics && !c.roles?.includes('sensitive'))
+  const find = re => usable.find(c => re.test(c.name))?.name
+  const http = find(/^http_?(?:code|status(?:_?code)?)$/i) ??
+    (find(/^request_method$/i) ? find(/^status$/i) : undefined)
+  const duration = usable.find(c => ['bigint', 'double'].includes(c.dataType) &&
+    /^(?:cons|request_time|response_time|duration(?:_ms)?|latency(?:_ms)?)$/i.test(c.name))?.name
+  return { http, duration, level: find(/^(?:log_?)?level$/i) }
+}
+
+export function overviewPlans(dialect, t, knowledge, lookbackMinutes = 60) {
   const q = (n) => dialect === 'mysql' ? `\`${n.replace(/`/g, '``')}\`` : dialect === 'postgres' ? n.split('.').map(p => `"${p.replace(/"/g, '""')}"`).join('.') : `"${n.replace(/"/g, '""')}"`
   // Aliases: one identifier even when the column name contains dots.
   const a = (n) => dialect === 'mysql' ? q(n) : `"${n.replace(/"/g, '""')}"`
   const T = q(t.name)
+  if (dialect === 'sls') {
+    const plans = [{ title: `${t.name} · 近 ${lookbackMinutes} 分钟日志量`, sql: `SELECT COUNT(*) AS total FROM ${T}`, chart: { type: 'kpi' }, width: 'half' }]
+    if (t.columns.some(c => c.name === '__time__')) {
+      const format = lookbackMinutes <= 180 ? '%Y-%m-%d %H:%i' : lookbackMinutes <= 4320 ? '%Y-%m-%d %H:00' : '%Y-%m-%d'
+      plans.push({ title: `${t.name} · 日志趋势`, sql: `SELECT date_format(from_unixtime(__time__), '${format}') AS bucket, count(*) AS n FROM ${T} GROUP BY 1 ORDER BY 1`, chart: { type: 'line' }, width: 'full' })
+    }
+    const { http, duration, level } = slsAnalytics(t.columns)
+    if (http) {
+      const code = `try_cast(${q(http)} AS bigint)`
+      const from = `FROM ${T} WHERE ${code} BETWEEN 100 AND 599`
+      const ok = `count_if(${code} BETWEEN 200 AND 299)`
+      plans.push({
+        title: 'HTTP 响应 · 有效状态码',
+        sql: `SELECT count(*) AS samples, ${ok} AS responses_2xx, round(100.0 * ${ok} / nullif(count(*), 0), 2) AS http_2xx_pct, count_if(${code} BETWEEN 500 AND 599) AS responses_5xx ${from}`,
+        chart: { type: 'kpi' }, width: 'full',
+      })
+      const latency = duration ? `, round(avg(${q(duration)}), 2) AS mean_value, approx_percentile(${q(duration)}, 0.95) AS p95` : ''
+      plans.push({
+        title: duration ? `HTTP 状态码 · ${duration} 均值和 P95（原始单位）` : 'HTTP 状态码分布',
+        sql: `SELECT ${code} AS http_status, count(*) AS samples${latency} ${from} GROUP BY 1 ORDER BY 2 DESC LIMIT 20`,
+        chart: { type: 'table' }, width: 'full',
+      })
+    } else if (level) {
+      plans.push({ title: '日志级别分布', sql: `SELECT ${q(level)} AS log_level, count(*) AS samples FROM ${T} WHERE ${q(level)} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 20`, chart: { type: 'bar' }, width: 'half' })
+    }
+    return plans
+  }
   const time = t.columns.find(c => c.roles.includes('time') && /date|time|stamp/.test(c.dataType) && !/update|modif/i.test(c.name)) ?? t.columns.find(c => c.roles.includes('time') && /date|time|stamp/.test(c.dataType))
   const measures = t.columns.filter(c => c.roles.includes('measure') && !c.roles.includes('flag')).slice(0, 2)
   const enums = t.columns.filter(c => c.roles.includes('enum') && !c.roles.includes('sensitive')).slice(0, 2)

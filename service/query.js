@@ -100,7 +100,7 @@ export const methods = {
     }
     const driver = await this.withDriver(ds, d => d)
     const prepared = prepareSql(admitted, { ...settings, useHint: dialect === 'mysql' && driver.useHint, dialect })
-    if (admitted.head === 'SELECT' && settings.scanGuardRows > 0 && !confirmScan && dialect !== 'elasticsearch') {
+    if (admitted.head === 'SELECT' && settings.scanGuardRows > 0 && !confirmScan && dialect !== 'elasticsearch' && dialect !== 'sls') {
       const risk = await this.scanRisk(ds, admitted.sql, settings)
       if (risk) {
         this.audit({ ds, sessionId, source, sql: admitted.sql, title, status: 'blocked', error: risk.message, actor })
@@ -145,10 +145,13 @@ export const methods = {
     if (settings.maskSensitive) {
       res.columns.forEach((f, i) => {
         const col = f.table ? schema?.tables.find(t => t.name === f.table)?.columns.find(c => c.name === f.column) : undefined
-        if (col?.roles.includes('sensitive') || SENSITIVE_NAME.test(f.name) || (!col && isCredentialToken(f.name, f.table))) sensitive.add(i)
+        if (col?.roles.includes('sensitive') || SENSITIVE_NAME.test(f.name) || (dialect === 'sls' && SENSITIVE_NAME.test(f.column)) || (!col && isCredentialToken(f.name, f.table))) sensitive.add(i)
       })
     }
-    for (const row of cells) for (const i of sensitive) row[i] = maskValue(res.columns[i].name, row[i])
+    for (const row of cells) for (const i of sensitive) {
+      const field = res.columns[i]
+      row[i] = maskValue(dialect === 'sls' && SENSITIVE_NAME.test(field.column) ? field.column : field.name, row[i])
+    }
     // Code → meaning for enum-like source columns (knowledge note first, then the column comment),
     // so IM cards can show "10（处理中）" instead of a bare code.
     const notes = this.knowledgeFor(ds.id).notes ?? {}

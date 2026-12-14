@@ -1,5 +1,5 @@
 /**
- * Read-only SQL admission for MySQL 5.7+, PostgreSQL, Elasticsearch SQL and SQLite.
+ * Read-only SQL admission for MySQL 5.7+, PostgreSQL, Elasticsearch SQL, SLS and SQLite.
  *
  * The guard is a syntactic first line of defence; execution additionally runs
  * inside a READ ONLY transaction with a server-side time limit, so a statement
@@ -10,6 +10,7 @@ const ALLOWED_HEADS = {
   mysql: new Set(['SELECT', 'SHOW', 'DESC', 'DESCRIBE', 'EXPLAIN', 'WITH']),
   postgres: new Set(['SELECT', 'SHOW', 'EXPLAIN', 'WITH', 'VALUES', 'TABLE']),
   elasticsearch: new Set(['SELECT', 'SHOW', 'DESC', 'DESCRIBE']),
+  sls: new Set(['SELECT']),
   sqlite: new Set(['SELECT', 'WITH', 'VALUES', 'EXPLAIN']),
 }
 
@@ -37,7 +38,7 @@ const FORBIDDEN = [
  *   mysql:          `--` starts a comment only before a char <= 0x20 or end of input, `#` comments, backslash escapes in '…' and "…", `…` identifiers
  *   postgres:       any `--` comments, no `#`, backslash escapes only inside E'…', $tag$…$tag$ dollar quoting, "…" identifiers
  *   sqlite:         any `--` comments, no `#`, no backslash escapes, "…" / `…` / […] identifiers
- *   elasticsearch:  any `--` comments, no `#`, no backslash escapes, "…" identifiers
+ *   elasticsearch, sls: any `--` comments, no `#`, no backslash escapes, "…" identifiers
  */
 export function dialectRules(dialect = 'mysql') {
   const mysql = dialect === 'mysql'
@@ -202,6 +203,18 @@ export function admitSql(input, { dialect = 'mysql' } = {}) {
   const head = (code.trim().match(/^\(*\s*([A-Za-z]+)/)?.[1] ?? '').toUpperCase()
   const allowed = ALLOWED_HEADS[dialect] ?? ALLOWED_HEADS.mysql
   if (!allowed.has(head)) throw new Error(`only read-only statements (${[...allowed].join(' / ')}) are allowed (got ${head || 'unknown'})`)
+  if (dialect === 'sls') {
+    // GetLogsV2 accepts cross-Logstore SQL as well as search pipelines. Only
+    // admit a flat SELECT. The driver checks the exact configured FROM target.
+    if (!/^SELECT\b/i.test(sql) || (code.match(/\bSELECT\b/gi) ?? []).length !== 1 ||
+      (code.match(/\bFROM\b/gi) ?? []).length !== 1 || /[|`]|\b(JOIN|UNION|INTERSECT|EXCEPT|WITH|INTO|OFFSET|FETCH)\b/i.test(code) ||
+      lexSql(sql, { dialect }).segments.some(s => s.kind === 'comment')) {
+      throw new Error('SLS only supports one SELECT ... FROM "Logstore" without joins, subqueries, comments or pipelines')
+    }
+    if (/\bLIMIT\b/i.test(code) && (!/\bLIMIT\s+\d+$/i.test(sql) || (code.match(/\bLIMIT\b/gi) ?? []).length !== 1)) {
+      throw new Error('SLS expects a final LIMIT followed by an integer')
+    }
+  }
   if (dialect === 'postgres') {
     if (PG_FORBIDDEN.test(code)) throw new Error('this PostgreSQL function is not allowed in read-only queries')
     if (/\bINTO\b/i.test(code) && head !== 'EXPLAIN') throw new Error('SELECT ... INTO is not allowed')
@@ -246,7 +259,9 @@ export function prepareSql(admitted, limits) {
   const dialect = limits.dialect ?? 'mysql'
   if (admitted.head === 'SELECT' || (admitted.head === 'WITH' && (dialect === 'postgres' || dialect === 'sqlite'))) {
     if (dialect === 'mysql' && limits.useHint !== false && !/MAX_EXECUTION_TIME/i.test(sql)) sql = sql.replace(/^(\(*\s*)SELECT\b/i, `$1SELECT /*+ MAX_EXECUTION_TIME(${Math.max(1, Math.floor(limits.timeoutMs))}) */`)
-    // Elasticsearch pages with fetch_size instead; PostgreSQL, SQLite and MySQL get a LIMIT one row past the cap.
+    // SLS buffers the entire response, so cap even explicit limits before sending.
+    if (dialect === 'sls' && admitted.hasLimit) sql = sql.replace(/\d+$/, n => String(Math.min(Number(n), limits.maxRows + 1)))
+    // Elasticsearch pages with fetch_size instead.
     if (!admitted.hasLimit && dialect !== 'elasticsearch') sql = `${sql}\nLIMIT ${limits.maxRows + 1}`
   }
   return sql

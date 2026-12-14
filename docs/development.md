@@ -33,10 +33,10 @@ The browser side (`dsh.client` in `package.json`) is a single module, [`lib/clie
 | `service/uploads.js` | CSV / Excel uploads into local SQLite (staged under `uploads/<uploadId>`, chunked, 1-hour expiry) |
 | `service/admin.js` | Storage stats, log retention and purge, config export / import, about info, Ask-page suggestions, onboarding |
 | `service/suggestions.js` | Knowledge suggestions mined from history and feedback |
-| `sql-guard.js` | Read-only SQL admission with per-dialect lexing (MySQL / PostgreSQL / SQLite / Elasticsearch) |
+| `sql-guard.js` | Read-only SQL admission with per-dialect lexing (MySQL / PostgreSQL / SQLite / Elasticsearch / SLS) |
 | `policy.js` | Access policies (tables, hidden and masked columns) |
 | `filters.js`, `analysis.js` | Filter injection; metrics, drill-down, attribution, alert evaluation, result comparison |
-| `drivers.js`, `sqlite-driver.js` | Database drivers |
+| `drivers.js`, `sqlite-driver.js`, `sls-driver.js` | Database and SLS drivers |
 | `store.js` | SQLite store `results.sqlite`: results, cache, snapshots, log records |
 | `channels/index.js` | Adapter registry and catalog (`registerAdapter`, `kindOf`, `listCatalog`) |
 | `channels/http.js`, `channels/message.js` | HTTP with timeouts and `ChannelError`; platform-neutral message helpers (chart PNG, Markdown tables, row-omission notes) |
@@ -105,6 +105,18 @@ Integration tests expect these local databases (see `test/lib/env.mjs`):
 | MySQL | `127.0.0.1:3306` | `user` / `root`, database `testdb` |
 | PostgreSQL | `127.0.0.1:5432` | `user` / `root`, database `testdb` |
 | Elasticsearch | `127.0.0.1:39200` | no auth |
+
+The SLS live test is opt-in. Choose an indexed Logstore with recent traffic. The test uses a temporary Harness store and compares a completed five-minute interval against [GetHistograms](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-gethistograms). It checks the total and every minute, rejects empty results and verifies the overview and freshness. It makes read-only requests to the selected region.
+
+```bash
+NL2SQL_SLS_LIVE=1 SLS_ENDPOINT=cn-hongkong.log.aliyuncs.com \
+  SLS_PROJECT=your-project SLS_LOGSTORE=your-logstore \
+  node test/run.mjs --filter sls-live --verbose
+```
+
+Set `ALIBABA_CLOUD_ACCESS_KEY_ID` and `ALIBABA_CLOUD_ACCESS_KEY_SECRET` in the test environment or use a two-line file with the ID first and secret second. Only the opt-in test reads `SLS_KEY_FILE` (default `~/.aliyun.key`). The plugin uses the Harness credential store.
+
+For HTTP business verification, also set `SLS_HTTP_FIELD` to the indexed HTTP code column, such as `httpCode`. Optionally set `SLS_DURATION_FIELD` to a numeric latency column such as `cons`. To replay a stable interval, set `SLS_HTTP_FROM` and `SLS_HTTP_TO` to Unix seconds (inclusive start, exclusive end). This checks the overview queries through the agent tool against a separate SDK query grouped by status. It recomputes the response rates, validates mean latency and bounds P95 by the observed minimum and maximum. Only aggregate values are returned.
 
 Known, intentionally unfixed failures are tracked in [`test/KNOWN_FAILURES.md`](../test/KNOWN_FAILURES.md).
 

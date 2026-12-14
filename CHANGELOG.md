@@ -5,6 +5,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Alibaba Cloud SLS.** Select a regional Project and Logstore, discover indexed fields, ask read-only SQL questions, and chart log volume over time. HTTP overviews include status distribution, response rates and latency percentiles where supported. Includes an opt-in live comparison with SLS histograms.
+- **Check all connections.** Verify all configured sources, including uploaded files, with per-source latency, errors and write-access warnings.
+
+### Changed
+- **Data Q&A.** Switch between natural language and SQL above the editor. The page shows three suggestions and a collapsible list of recent questions. Chat cards fold intermediate steps and group secondary actions in a menu.
+
+### Fixed
+- Clear connection fields when switching engines, show the correct engine on connection tests and follow the current source selected in Manage. Keep navigation on one line in narrow panels.
+
 ## [0.18.1] - 2026-11-16
 
 ### Added

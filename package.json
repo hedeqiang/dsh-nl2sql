@@ -1,7 +1,7 @@
 {
   "name": "@hedeqiang/dsh-nl2sql",
   "version": "0.18.1",
-  "description": "Ask MySQL, PostgreSQL, Elasticsearch and CSV/Excel in plain language inside DeepSeek Harness: charts, dashboards, alerts, and IM push and bots for Lark/Feishu, Telegram, WeCom and DingTalk.",
+  "description": "Ask MySQL, PostgreSQL, Elasticsearch, Alibaba Cloud SLS and CSV/Excel in plain language inside DeepSeek Harness. Includes charts, dashboards, alerts and IM bots.",
   "type": "module",
   "bin": {
     "nl2sql-mcp": "bin/nl2sql-mcp.mjs"
@@ -19,6 +19,7 @@
     "service/*.js",
     "channels/*.js",
     "drivers.js",
+    "sls-driver.js",
     "policy.js",
     "filters.js",
     "im.js",
@@ -40,6 +41,7 @@
     "docs/channels.md"
   ],
   "dependencies": {
+    "@alicloud/sls20201230": "5.12.0",
     "@larksuiteoapi/node-sdk": "1.76.0",
     "@resvg/resvg-js": "2.6.2",
     "echarts": "6.1.0",
@@ -74,6 +76,7 @@
   "license": "MIT",
   "author": "hedeqiang <laravel_code@163.com>",
   "keywords": [
+    "aliyun-sls",
     "bi",
     "deepseek-harness",
     "dingtalk",

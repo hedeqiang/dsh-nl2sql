@@ -304,7 +304,7 @@ export const methods = {
     const schema = await this.visibleSchema(ds)
     const t = schema.tables.find(x => x.name === table)
     if (!t) throw new UserError('nl2sql/unknown-table', `表不存在或无权访问：${table}`)
-    const plans = overviewPlans(ds.type ?? 'mysql', t, this.knowledgeFor(ds.id))
+    const plans = overviewPlans(ds.type ?? 'mysql', t, this.knowledgeFor(ds.id), ds.lookbackMinutes)
     const results = []
     for (const plan of plans) {
       try {
@@ -332,7 +332,7 @@ export const methods = {
       const refs = referencedTables(w.sql, schema.tables, { dialect: ds.type ?? 'mysql' })
       for (const t of schema.tables.filter(x => refs.includes(x.name))) {
         for (const c of t.columns) {
-          if (c.roles.includes('time') && /date|time|stamp/.test(c.dataType)) {
+          if (c.roles.includes('time') && (/date|time|stamp/.test(c.dataType) || ds.type === 'sls' && c.name === '__time__')) {
             time.set(c.name, { column: c.name, label: c.comment || c.name, tables: [...new Set([...(time.get(c.name)?.tables ?? []), t.name])] })
           } else if ((c.roles.includes('enum') || c.roles.includes('geo')) && !c.roles.includes('sensitive')) {
             const prev = dims.get(c.name)

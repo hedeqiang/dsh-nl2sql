@@ -2,6 +2,7 @@
 // resetSettings, aboutInfo, exportConfig / importConfig, askSuggestions, onboardingStatus,
 // widget widths + reorderWidgets, and the large-schema overview. Local file data sources only.
 import { test, summary, assert } from '../lib/assert.mjs'
+import { schemaExamples } from '../../service/admin.js'
 import { boot, fakeSchedule } from '../lib/harness.mjs'
 
 const app = await boot({ label: 'svc-admin' })
@@ -82,6 +83,14 @@ try {
   })
 
   // --------------------------------------------------------------- Ask page
+  await test('schema examples mix question types even for many similar tables', () => {
+    const columns = [{ name: 'ts', roles: ['time'] }, { name: 'city', roles: ['enum'], values: ['a', 'b'] }]
+    const tables = Array.from({ length: 10 }, (_, i) => ({ name: 'sales_' + i, role: 'fact', columns }))
+    const first = schemaExamples({ tables }).slice(0, 3)
+    assert.equal(first.filter(s => s.includes('最近 30 天')).length, 1)
+    assert.ok(first.some(s => s.includes('分布')))
+  })
+
   await test('askSuggestions: metrics, 👍 questions, schema examples (zh/en), recent agent questions', async () => {
     let r = await call('askSuggestions', { datasourceId: ds.id })
     assert.equal(r.tableCount, 1)

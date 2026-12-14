@@ -305,8 +305,14 @@
         result.hiddenColumns > 0 && h('span', { key: 'h', className: 'n2s-badge warn', title: t('policy.hiddenInResult') }, fmt(t, 'policy.hiddenCount', { count: result.hiddenColumns })),
         result.filters?.length > 0 && h('span', { key: 'f', className: 'n2s-badge blue', title: result.filters.map(f => f.description).join('\n') }, fmt(t, 'filter.appliedCount', { count: result.filters.length })),
       ].filter(Boolean)
+      const inChat = Boolean(onFeedback)
       const hidden = onPinned?.hidden
       const moreItems = [
+        inChat && !hidden && { label: t('fb.up'), icon: Icon.thumbUp(), checked: rated === 'up', onClick: () => rate('up') },
+        inChat && !hidden && { label: t('fb.down'), icon: Icon.thumbDown(), checked: rated === 'down', onClick: () => setRating(rating === 'down' ? null : 'down') },
+        inChat && !hidden && { label: t(pinned ? 'result.pinned' : 'result.pin'), icon: Icon.pin(), disabled: pinned || pinning, onClick: pin },
+        inChat && { label: t('im.share'), icon: Icon.send(), onClick: () => setSending(true) },
+        inChat && { divider: true },
         { label: t('result.copySql'), icon: Icon.copy(14), onClick: copySql },
         { label: t('sql.edit'), icon: Icon.edit(14), onClick: () => { setShowSql(true); setEditing(result.sql) } },
         { divider: true },
@@ -320,7 +326,7 @@
         !hidden && { label: savedExample ? t('kb.exampleSaved') : t('kb.saveExample'), icon: Icon.spark(14), disabled: savedExample || savingExample, onClick: saveExample },
         ...extItems(extend.resultMenu, { t, result }),
       ]
-      const chartPicker = result.rows.length > 0 && h(Dropdown, {
+      const chartPicker = result.rows.length > 0 && !(inChat && result.rows.length === 1 && result.columns.length === 1) && h(Dropdown, {
         label: t('result.chartType'),
         trigger: { className: 'n2s-btn small ghost', content: h(React.Fragment, null, chart.type === 'table' ? Icon.table(14) : Icon.chart(14), t(`chart.${chart.type}`), Icon.chev(10)) },
         items: available.map(c => ({ label: t(`chart.${c}`), checked: chart.type === c, onClick: () => setType(c) })),
@@ -330,7 +336,7 @@
           result.title && h('span', { className: 'title', title: result.title }, result.title),
           h('span', { className: 'n2s-result-meta' },
             h('span', null, fmt(t, 'result.rows', { count: result.rowCount }), result.truncated ? t('result.truncated') : ''),
-            h('span', { className: 'sep' }, '·'), h('span', null, fmt(t, 'result.elapsed', { ms: result.elapsedMs })),
+            !inChat && h(React.Fragment, null, h('span', { className: 'sep' }, '·'), h('span', null, fmt(t, 'result.elapsed', { ms: result.elapsedMs }))),
             result.datasourceName && h(React.Fragment, null, h('span', { className: 'sep' }, '·'), h('span', { className: 'n2s-ellipsis', style: { maxWidth: 160 } }, result.datasourceName))),
           flags,
           h('span', { className: 'n2s-grow' }),
@@ -344,15 +350,16 @@
           flash && h('span', { className: 'n2s-small n2s-muted', role: 'status' }, flash),
           h('span', { className: 'n2s-grow' }),
           embedded && h('span', { className: 'n2s-faint n2s-small' }, fmt(t, 'result.rows', { count: result.rowCount }), ' · ', fmt(t, 'result.elapsed', { ms: result.elapsedMs })),
-          !hidden && h('button', { type: 'button', className: 'n2s-iconbtn', 'aria-pressed': rated === 'up', title: t('fb.up'), 'aria-label': t('fb.up'), onClick: () => rate('up') }, Icon.thumbUp()),
-          !hidden && h('button', { type: 'button', className: 'n2s-iconbtn', 'aria-pressed': rated === 'down' || rating === 'down', title: t('fb.down'), 'aria-label': t('fb.down'), onClick: () => setRating(rating === 'down' ? null : 'down') }, Icon.thumbDown()),
-          !hidden && h('button', { type: 'button', className: 'n2s-iconbtn', disabled: pinned || pinning, 'aria-busy': pinning || undefined, 'aria-pressed': pinned, title: pinned ? t('result.pinned') : t('result.pin'), 'aria-label': t('result.pin'), onClick: pin }, Icon.pin()),
-          h('button', { type: 'button', className: 'n2s-iconbtn', title: t('im.share'), 'aria-label': t('im.share'), onClick: () => setSending(true) }, Icon.send()),
+          !inChat && !hidden && h('button', { type: 'button', className: 'n2s-iconbtn', 'aria-pressed': rated === 'up', title: t('fb.up'), 'aria-label': t('fb.up'), onClick: () => rate('up') }, Icon.thumbUp()),
+          !inChat && !hidden && h('button', { type: 'button', className: 'n2s-iconbtn', 'aria-pressed': rated === 'down' || rating === 'down', title: t('fb.down'), 'aria-label': t('fb.down'), onClick: () => setRating(rating === 'down' ? null : 'down') }, Icon.thumbDown()),
+          !inChat && !hidden && h('button', { type: 'button', className: 'n2s-iconbtn', disabled: pinned || pinning, 'aria-busy': pinning || undefined, 'aria-pressed': pinned, title: pinned ? t('result.pinned') : t('result.pin'), 'aria-label': t('result.pin'), onClick: pin }, Icon.pin()),
+          !inChat && h('button', { type: 'button', className: 'n2s-iconbtn', title: t('im.share'), 'aria-label': t('im.share'), onClick: () => setSending(true) }, Icon.send()),
           h(Dropdown, { label: t('result.more'), trigger: { content: Icon.more() }, items: moreItems })),
         rating === 'down' && h(FeedbackForm, { t, onCancel: () => setRating(null), onSubmit: (comment) => rate('down', comment) }),
         rated && h('div', { className: 'n2s-notice', role: 'status' }, rated === 'up' ? t('fb.thanksUp') : t('fb.thanksDown')),
         sending && h(SendDialog, { t, initial: { title: result.title || t('tool.query'), text: question ? `> ${question}` : '', resultIds: [result.resultId] }, onClose: () => setSending(false) }),
         showSql && editing === null && h('div', { style: { position: 'relative' } },
+          inChat && h('div', { className: 'n2s-muted n2s-small' }, fmt(t, 'result.elapsed', { ms: result.elapsedMs })),
           h('pre', { className: 'n2s-code', style: { paddingRight: 72 } }, prettySql(result.sql)),
           h('div', { className: 'n2s-row', style: { position: 'absolute', top: 6, right: 6, gap: 2 } },
             h('button', { type: 'button', className: 'n2s-iconbtn', title: t('result.copy'), 'aria-label': t('result.copy'), onClick: copySql }, Icon.copy(14)),

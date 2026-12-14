@@ -43,8 +43,11 @@
         const r = btn.current.getBoundingClientRect()
         const width = 200
         const left = align === 'end' ? Math.max(8, r.right - width) : Math.min(window.innerWidth - width - 8, r.left)
-        const below = window.innerHeight - r.bottom > 260
-        setPos(below ? { left, top: r.bottom + 4, minWidth: width } : { left, bottom: window.innerHeight - r.top + 4, minWidth: width })
+        const space = window.innerHeight - r.bottom
+        const below = space >= r.top
+        const maxHeight = Math.max(64, (below ? space : r.top) - 12)
+        setPos({ left, minWidth: width, maxHeight, overflowY: 'auto', boxSizing: 'border-box',
+          ...(below ? { top: r.bottom + 4 } : { bottom: window.innerHeight - r.top + 4 }) })
         const onDown = (e) => { if (!menu.current?.contains(e.target) && !btn.current?.contains(e.target)) setOpen(false) }
         const onKey = (e) => {
           if (e.key === 'Escape') { setOpen(false); btn.current?.focus() }
@@ -55,7 +58,7 @@
             e.preventDefault()
           }
         }
-        const onScroll = () => setOpen(false)
+        const onScroll = e => { if (e.target !== menu.current) setOpen(false) }
         document.addEventListener('mousedown', onDown)
         document.addEventListener('keydown', onKey)
         window.addEventListener('scroll', onScroll, true)

@@ -5,6 +5,7 @@
 import { DIALECTS, createDriver, describeError } from '../drivers.js'
 import { filterSchema, normalizePolicy, policyActive } from '../policy.js'
 import { sanitizeTableName } from '../sqlite-driver.js'
+import { listSlsResources, slsEndpoint, slsResource } from '../sls-driver.js'
 import { join } from 'node:path'
 import { normalizeChatPolicy } from './access.js'
 import { CREDENTIAL_SCOPE, DEFAULT_SETTINGS, RETENTION_MAX, RETENTION_MIN, SUPPORTED_TYPES, UserError, clampInt, newId, oneOf, pick, requireText } from './shared.js'
@@ -113,6 +114,7 @@ export const methods = {
       type: ds.type ?? 'mysql',
       hasPassword: Boolean(ds.hasPassword),
       hasApiKey: Boolean(ds.hasApiKey),
+      ...(ds.type === 'sls' ? { logstore: ds.logstore, lookbackMinutes: ds.lookbackMinutes, hasAccessKey: Boolean(ds.hasAccessKey) } : {}),
       ...(ds.needsSecret ? { needsSecret: true } : {}),
       ssh: ds.ssh ? { enabled: Boolean(ds.ssh.enabled), host: ds.ssh.host, port: ds.ssh.port, user: ds.ssh.user, auth: ds.ssh.auth ?? 'password', hasSecret: Boolean(ds.ssh.hasSecret) } : { enabled: false },
       current: this.state.current === ds.id,
@@ -170,6 +172,7 @@ export const methods = {
       ...ds,
       password: secrets.password ?? '',
       apiKey: secrets.apiKey ?? '',
+      ...(ds.type === 'sls' ? pick(secrets, ['accessKeyId', 'accessKeySecret']) : {}),
       ssh: ds.ssh?.enabled ? { ...ds.ssh, password: secrets.sshPassword ?? '', privateKey: secrets.sshPrivateKey ?? '', passphrase: secrets.sshPassphrase ?? '' } : undefined,
     }
   },
@@ -178,6 +181,7 @@ export const methods = {
     const out = existing ? { ...existing } : { id: newId('ds'), type: 'mysql', createdAt: Date.now() }
     if (input.type !== undefined) out.type = oneOf(input.type, SUPPORTED_TYPES, 'type')
     out.type ??= 'mysql'
+    if (existing && existing.type !== out.type && [existing.type, out.type].includes('sls')) throw new UserError('nl2sql/invalid', '不能更改 SLS 数据源类型')
     if (input.name !== undefined) out.name = requireText(input.name, 'name', 64)
     if (input.host !== undefined) out.host = requireText(input.host, 'host', 255)
     if (input.port !== undefined) out.port = clampInt(input.port, 1, 65535, 'port')
@@ -202,6 +206,18 @@ export const methods = {
         ? { enabled: true, host: requireText(sh.host, 'ssh.host', 255), port: clampInt(sh.port ?? 22, 1, 65535, 'ssh.port'), user: requireText(sh.user, 'ssh.user', 128), auth: sh.auth === 'key' ? 'key' : 'password', hasSecret: existing?.ssh?.hasSecret ?? false }
         : { enabled: false }
     }
+    if (out.type === 'sls') {
+      out.host = slsEndpoint(out.host)
+      out.database = slsResource(out.database, 'Project')
+      out.logstore = slsResource(String(input.logstore ?? out.logstore ?? '').trim(), 'Logstore')
+      out.lookbackMinutes = clampInt(input.lookbackMinutes ?? out.lookbackMinutes ?? 60, 1, 43200, 'lookbackMinutes')
+      out.ssl = true
+      out.port = 443
+      delete out.user
+      delete out.ssh
+      delete out.charset
+      delete out.schemas
+    }
     if (out.type === 'sqlite') {
       out.host = 'local'
       out.port = 0
@@ -213,7 +229,7 @@ export const methods = {
     out.port ??= DIALECTS[out.type].defaultPort
     if (out.type === 'mysql') out.charset ??= 'utf8mb4'
     out.timezone ??= 'local'
-    const required = out.type === 'elasticsearch' ? ['name', 'host'] : out.type === 'sqlite' ? ['name'] : ['name', 'host', 'database', 'user']
+    const required = out.type === 'elasticsearch' ? ['name', 'host'] : ['sqlite', 'sls'].includes(out.type) ? ['name'] : ['name', 'host', 'database', 'user']
     for (const k of required) if (!out[k]) throw new UserError('nl2sql/invalid', `缺少字段：${k}`)
     if (out.type === 'elasticsearch') out.database ||= '*'
     if (checkName && this.state.datasources.some(d => d.name === out.name && d.id !== out.id)) throw new UserError('nl2sql/duplicate', `数据源名称已存在：${out.name}`)
@@ -222,8 +238,14 @@ export const methods = {
   },
 
   /** Secrets supplied by a form: only non-empty fields replace stored values. */
-  secretPatch(input) {
+  secretPatch(input, type = input.type) {
     const patch = {}
+    if (type === 'sls') {
+      for (const key of ['accessKeyId', 'accessKeySecret']) {
+        if (typeof input[key] === 'string' && input[key].trim()) patch[key] = input[key].trim()
+      }
+      return patch
+    }
     if (typeof input.password === 'string' && (input.password !== '' || input.clearPassword)) patch.password = input.password
     if (typeof input.apiKey === 'string' && (input.apiKey !== '' || input.clearApiKey)) patch.apiKey = input.apiKey
     const sh = input.ssh ?? {}
@@ -236,7 +258,12 @@ export const methods = {
   async saveDatasource(input) {
     const existing = input.id ? this.requireDatasource(input.id) : undefined
     const ds = this.normalizeDatasourceInput(input, existing)
-    const patch = this.secretPatch(input)
+    const patch = this.secretPatch(input, ds.type)
+    if (ds.type === 'sls') {
+      const keys = { ...(existing ? await this.readSecrets(ds.id) : {}), ...patch }
+      if (!keys.accessKeyId || !keys.accessKeySecret) throw new UserError('nl2sql/invalid', '请填写 AccessKey ID 和 AccessKey Secret')
+      ds.hasAccessKey = true
+    }
     if (Object.keys(patch).length) {
       const secrets = await this.writeSecrets(ds.id, patch)
       ds.hasPassword = Boolean(secrets.password)
@@ -250,6 +277,14 @@ export const methods = {
     if (!this.state.current) this.state.current = ds.id
     await this.closeDriver(ds.id)
     this.schemas.delete(ds.id)
+    if (ds.type === 'sls' && existing && (existing.host !== ds.host || existing.database !== ds.database || existing.logstore !== ds.logstore)) {
+      delete ds.schemaAnalyzedAt
+    }
+    // A successful check belongs to a specific connection, including its credentials.
+    const connectionFields = ['type', 'host', 'port', 'database', 'logstore', 'user', 'ssl', 'schemas', 'charset', 'timezone', 'ssh']
+    if (existing && (Object.keys(patch).length || connectionFields.some(k => JSON.stringify(ds[k]) !== JSON.stringify(existing[k])))) {
+      for (const k of ['lastTestOk', 'lastTestAt', 'serverVersion', 'readOnlyGrant']) delete ds[k]
+    }
     await this.save()
     return this.publicDatasource(ds)
   },
@@ -309,7 +344,7 @@ export const methods = {
     }
     const current = this.findDatasource(this.state.current) ?? (this.state.datasources.length === 1 ? this.state.datasources[0] : undefined)
     if (!current) throw new UserError('nl2sql/no-datasource', this.state.datasources.length === 0
-      ? '尚未配置任何数据源。请用户在左侧栏「数据问答」页面新建数据源（MySQL / PostgreSQL / Elasticsearch）。'
+      ? '尚未配置任何数据源。请用户在左侧栏「数据问答」页面新建数据源（MySQL / PostgreSQL / Elasticsearch / 阿里云 SLS）。'
       : `当前会话未选择数据源。可用数据源：${this.state.datasources.map(d => d.name).join('、')}。调用 nl2sql_datasource action=use 选择一个。`)
     return current
   },
@@ -396,6 +431,13 @@ export const methods = {
     }
   },
 
+  async listSlsResources(input) {
+    const ds = input.id ? this.requireDatasource(input.id) : undefined
+    if (ds && ds.type !== 'sls') throw new UserError('nl2sql/invalid', '请选择 SLS 数据源')
+    const keys = { ...(ds ? await this.readSecrets(ds.id) : {}), ...this.secretPatch(input, 'sls') }
+    return listSlsResources({ ...keys, host: input.host, database: input.database?.trim() })
+  },
+
   async testConnection(input) {
     let ds
     let secrets
@@ -407,7 +449,7 @@ export const methods = {
       ds = this.normalizeDatasourceInput({ ...input, name: input.name || base?.name || 'test' }, base ? { ...base } : undefined, { checkName: false })
       temporary = true
       secrets = { ...(base ? await this.readSecrets(base.id) : {}) }
-      const patch = this.secretPatch(input)
+      const patch = this.secretPatch(input, ds.type)
       Object.assign(secrets, patch)
     }
     const started = Date.now()
@@ -416,13 +458,13 @@ export const methods = {
       driver = await createDriver(await this.driverConfig(ds, secrets))
       const info = await driver.test()
       const result = { ok: true, latencyMs: Date.now() - started, ...info, viaSsh: Boolean(ds.ssh?.enabled) }
-      if (!temporary) {
+      if (!temporary && this.findDatasource(ds.id) === ds) {
         Object.assign(ds, { serverVersion: info.version, lastTestAt: Date.now(), lastTestOk: true, readOnlyGrant: info.readOnlyGrant })
         await this.save()
       }
       return result
     } catch (error) {
-      if (!temporary) {
+      if (!temporary && this.findDatasource(ds.id) === ds) {
         Object.assign(ds, { lastTestAt: Date.now(), lastTestOk: false })
         await this.save()
       }

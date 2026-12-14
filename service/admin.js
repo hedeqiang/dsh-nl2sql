@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { DEFAULT_SETTINGS, RECORD_LIMITS, UserError, newId, pick } from './shared.js'
+import { DEFAULT_SETTINGS, RECORD_LIMITS, UserError, newId, pick, slsAnalytics } from './shared.js'
 import { widgetWidth } from './dashboards.js'
 import { kindOf } from '../channels/index.js'
 import { findIdentityClash, normalizeIdentities, normalizeUserRecord } from './access.js'
@@ -18,7 +18,7 @@ const PKG = (() => { try { return JSON.parse(readFileSync(new URL('../package.js
 const CONFIG_FORMAT = 'dsh-nl2sql-config'
 const SECTIONS = ['settings', 'datasources', 'knowledge', 'dashboards', 'alerts', 'reports', 'channels', 'users']
 /** Datasource fields carried by a config export (never secrets). */
-const DS_FIELDS = ['id', 'name', 'type', 'host', 'port', 'database', 'user', 'charset', 'timezone', 'ssl', 'schemas', 'description', 'privacy', 'policy']
+const DS_FIELDS = ['id', 'name', 'type', 'host', 'port', 'database', 'user', 'charset', 'timezone', 'ssl', 'schemas', 'logstore', 'lookbackMinutes', 'description', 'privacy', 'policy']
 const ALERT_RUNTIME = ['state', 'lastCheckedAt', 'lastValue', 'lastResultId', 'lastFiredAt', 'lastError']
 const REPORT_FIELDS = ['id', 'title', 'scope', 'question', 'instructions', 'period', 'time', 'weekdays', 'timeZone', 'target']
 const CHANNEL_FIELDS = ['id', 'name', 'type', 'platform', 'domain', 'appId', 'receiveIdType', 'receiveId', 'description', 'isDefault', 'chartMode', 'config', 'bot']
@@ -44,7 +44,7 @@ export function schemaExamples(schema, locale = 'zh') {
   const byRows = (a, b) => (b.rows ?? 0) - (a.rows ?? 0)
   const tables = [...schema.tables.filter(tb => tb.role === 'fact').sort(byRows), ...schema.tables.filter(tb => tb.role !== 'fact' && tb.role !== 'log' && tb.role !== 'config').sort(byRows)].filter(tb => !tb.blocked)
   const colLabel = (c) => (en ? c.name : (c.comment || c.name).split(/[\s:：,，(（]/)[0])
-  // Round-robin: first template of every table, then the second, … so a page mixes tables.
+  // Group by question type, then alternate types and tables on each page.
   const perTable = tables.slice(0, 12).map(f => {
     const label = en ? f.name.split('.').pop() : tableLabel(f)
     const qs = []
@@ -52,20 +52,42 @@ export function schemaExamples(schema, locale = 'zh') {
     const enumCol = f.columns.find(c => c.roles.includes('enum') && c.values?.length && !c.roles.includes('sensitive'))
     const enum2 = f.columns.filter(c => c.roles.includes('enum') && c.values?.length && !c.roles.includes('sensitive'))[1]
     const measure = f.columns.find(c => c.roles.includes('measure') && !c.roles.includes('flag') && !c.roles.includes('id') && !/_no$|uid$|_id$/i.test(c.name))
-    if (time) qs.push(en ? `${label} trend per day over the last 30 days` : `最近 30 天每天的${label}数量趋势`)
-    if (enumCol) qs.push(en ? `${label} by ${enumCol.name}` : `${label}按${colLabel(enumCol)}的分布`)
-    if (measure && enumCol) qs.push(en ? `Total ${measure.name} of ${label} by ${enumCol.name}` : `各${colLabel(enumCol)}的${label}${colLabel(measure)}合计`)
-    if (time && enumCol) qs.push(en ? `How did ${label} by ${enumCol.name} change week over week?` : `${label}按${colLabel(enumCol)}的周环比变化`)
-    if (measure) qs.push(en ? `Top 10 ${label} by ${measure.name}` : `${colLabel(measure)}最大的 10 条${label}`)
-    if (enum2) qs.push(en ? `${label} by ${enumCol.name} and ${enum2.name}` : `${label}按${colLabel(enumCol)}和${colLabel(enum2)}的交叉分布`)
-    if (time) qs.push(en ? `How many ${label} were added yesterday compared with the day before?` : `昨天新增了多少${label}？和前一天相比如何？`)
+    if (time) qs[0] = en ? `${label} trend per day over the last 30 days` : `最近 30 天每天的${label}数量趋势`
+    if (enumCol) qs[1] = en ? `${label} by ${enumCol.name}` : `${label}按${colLabel(enumCol)}的分布`
+    if (measure && enumCol) qs[2] = en ? `Total ${measure.name} of ${label} by ${enumCol.name}` : `各${colLabel(enumCol)}的${label}${colLabel(measure)}合计`
+    if (time && enumCol) qs[3] = en ? `How did ${label} by ${enumCol.name} change week over week?` : `${label}按${colLabel(enumCol)}的周环比变化`
+    if (measure) qs[4] = en ? `Top 10 ${label} by ${measure.name}` : `${colLabel(measure)}最大的 10 条${label}`
+    if (enum2) qs[5] = en ? `${label} by ${enumCol.name} and ${enum2.name}` : `${label}按${colLabel(enumCol)}和${colLabel(enum2)}的交叉分布`
+    if (time) qs[6] = en ? `How many ${label} were added yesterday compared with the day before?` : `昨天新增了多少${label}？和前一天相比如何？`
     return qs
   })
   const out = []
-  for (let i = 0; perTable.some(q => q[i]); i++) for (const q of perTable) if (q[i]) out.push(q[i])
+  const byType = Array.from({ length: 7 }, (_, i) => perTable.map(q => q[i]).filter(Boolean))
+  for (let i = 0; i < perTable.length; i++) {
+    for (const group of byType) if (group[i]) out.push(group[i])
+  }
   out.push(en ? 'What are the core business tables and how are they related?' : '这个库里有哪些核心业务表？它们之间是什么关系？')
   out.push(en ? 'Which 10 tables hold the most rows?' : '数据量最大的 10 张表是哪些？')
   return out
+}
+
+function slsExamples(schema, minutes, lang) {
+  const en = lang === 'en'
+  const { http, duration, level } = slsAnalytics(schema?.tables[0]?.columns)
+  const questions = []
+  if (http) {
+    questions.push(en
+      ? `Compare the HTTP 2xx rate in the last ${minutes} minutes with the previous period. Which codes contributed most to non-2xx responses?`
+      : `最近 ${minutes} 分钟 HTTP 2xx 占比较前一时段如何变化？非 2xx 主要集中在哪些状态码？`)
+    if (duration) questions.push(en
+      ? `Compare mean and P95 ${duration} by HTTP status in the last ${minutes} minutes, in the original units`
+      : `最近 ${minutes} 分钟各 HTTP 状态码的 ${duration} 均值和 P95 相差多少？保留原单位。`)
+    questions.push(en ? 'When was the 5xx rate highest in the last hour? Include sample sizes.' : '最近一小时哪个时段的 5xx 占比最高？同时列出样本量。')
+  }
+  if (level) questions.push(en ? 'How did the share of ERROR logs change over the last hour?' : '最近一小时 ERROR 级别的日志占比有什么变化？')
+  return questions.concat(en
+    ? [`Count logs in the last ${minutes} minutes`, 'Chart log volume per minute for the last hour', 'Which minute had the most logs in the last hour?', 'Which log fields support analytics?']
+    : [`最近 ${minutes} 分钟有多少条日志？`, '画出最近一小时每分钟的日志量', '最近一小时哪一分钟的日志最多？', '哪些日志字段支持统计分析？'])
 }
 
 /** Example questions from the metric library (two templates per metric). */
@@ -149,7 +171,7 @@ export const methods = {
     const verified = [...k.examples].reverse().map(e => e.question)
     let schema
     if (ds.schemaAnalyzedAt || this.schemas.has(ds.id)) { try { schema = await this.visibleSchema(ds) } catch {} }
-    const schemaQs = schemaExamples(schema, lang)
+    const schemaQs = ds.type === 'sls' ? slsExamples(schema, ds.lookbackMinutes ?? 60, lang) : schemaExamples(schema, lang)
     // Interleave sources so every page is a mix: metric, liked, verified, schema, schema …
     const sources = [metricQs, liked, lang === 'zh' ? verified : [], schemaQs]
     const weights = [1, 1, 1, 2]
@@ -219,6 +241,7 @@ export const methods = {
         type: ds.type ?? 'mysql',
         hasPassword: Boolean(ds.hasPassword),
         hasApiKey: Boolean(ds.hasApiKey),
+        ...(ds.type === 'sls' ? { hasAccessKey: Boolean(ds.hasAccessKey) } : {}),
         ssh: ds.ssh?.enabled ? { enabled: true, host: ds.ssh.host, port: ds.ssh.port, user: ds.ssh.user, auth: ds.ssh.auth ?? 'password', hasSecret: Boolean(ds.ssh.hasSecret) } : { enabled: false },
         ...(ds.type === 'sqlite' ? { localFile: true } : {}),
       })),
@@ -286,7 +309,7 @@ export const methods = {
       for (const src of doc.datasources ?? []) {
         const name = String(src?.name ?? '').trim()
         if (!name) { r.skipped++; warn('datasources', '缺少名称的数据源已跳过'); continue }
-        const needsSecret = Boolean(src.hasPassword || src.hasApiKey || src.ssh?.hasSecret)
+        const needsSecret = Boolean(src.type === 'sls' || src.hasPassword || src.hasApiKey || src.ssh?.hasSecret)
         const existing = this.findDatasource(dsByName.get(name))
         try {
           const input = { ...pick(src, DS_FIELDS.filter(k => k !== 'id')), ssh: src.ssh?.enabled ? { ...src.ssh } : { enabled: false } }

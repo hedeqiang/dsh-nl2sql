@@ -4,6 +4,32 @@
       try { return JSON.parse(raw || '{}') } catch { return {} }
     }
 
+    function toolText(block) {
+      return block.content?.filter(c => c.type === 'text').map(c => c.text).join('\n') || block.error?.code || ''
+    }
+
+    function toolDetails(label, text) {
+      return text && h('details', null, h('summary', null, label), h('pre', { className: 'n2s-code' }, text))
+    }
+
+    // The host already labels each tool. Keep the inputs/outputs available on demand.
+    function makeContextToolView(ctx, kind) {
+      return function ContextToolView({ block, phase }) {
+        const t = useMemo(() => ctx.locale.bind(NS), [])
+        useSyncExternalStore(ctx.locale.subscribe.bind(ctx.locale), () => ctx.locale.getSnapshot(), () => ctx.locale.getSnapshot())
+        if (phase !== 'result') return h('span', { className: 'n2s-spin n2s-muted' })
+        const text = toolText(block)
+        if (!text) return null
+        const data = parseArgs(text)
+        const label = kind === 'schema' && Number.isInteger(block.meta?.tableCount)
+          ? fmt(t, 'ds.tableCount', { count: block.meta.tableCount })
+          : t(`tool.${kind}`)
+        return h('div', { className: 'n2s-toolcard n2s-stepinfo' },
+          block.isError ? h('div', { className: 'n2s-notice err' }, text) :
+            toolDetails(label, data && Object.keys(data).length ? JSON.stringify(data, null, 2) : text))
+      }
+    }
+
     function makeOverviewToolView(ctx) {
       return function Nl2SqlOverviewView(props) {
         const t = useMemo(() => ctx.locale.bind(NS), [])
@@ -29,7 +55,7 @@
     }
 
     /** The latest user message before this tool call, used as the feedback question. */
-    function findQuestion(props) {
+    function useToolQuestion(props) {
       try {
         const nodes = props.useChat?.((s) => s.nodes ?? s.items ?? null)
         if (!Array.isArray(nodes)) return ''
@@ -43,13 +69,18 @@
     }
 
     function makeToolView(ctx, kind) {
-      return function Nl2SqlToolView(props) {
+      // The host may reuse a tool slot across calls. Never reuse a fetched result,
+      // expanded SQL or feedback state when the result changes.
+      function Nl2SqlToolView(props) {
         const t = useMemo(() => ctx.locale.bind(NS), [])
         setUiLang(useSyncExternalStore(ctx.locale.subscribe.bind(ctx.locale), () => ctx.locale.getSnapshot(), () => ctx.locale.getSnapshot()))
         const block = props.block
         const settled = props.phase === 'result'
         const meta = settled ? block.meta : undefined
         const args = settled ? parseArgs(block.call?.argsRaw) : parseArgs(block?.argsRaw)
+        const question = useToolQuestion(props)
+        const intermediate = kind === 'query' && (meta?.hidden || args.show === false)
+        const [expanded, setExpanded] = useState(false)
         const [result, setResult] = useState(null)
         const [state, setState] = useState('idle')
         const load = useCallback(async (rerun) => {
@@ -63,30 +94,37 @@
             setState('error'); setResult({ error: e.message })
           }
         }, [meta?.resultId])
-        useEffect(() => { if (settled && !block.isError) load(false) }, [settled, meta?.resultId])
+        useEffect(() => {
+          if (settled && !block.isError && (!intermediate || expanded) && state === 'idle') load(false)
+        }, [settled, block.isError, intermediate, expanded, state, load])
         const title = args.title || (kind === 'chart' ? t('tool.chart') : t('tool.query'))
         if (!settled) {
           return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-spin n2s-muted' }), h('span', { className: 'n2s-muted' }, t('tool.running')), h('span', null, title)),
-            args.sql && h('pre', { className: 'n2s-code', style: { marginTop: 8 } }, args.sql))
+            toolDetails(t('result.sql'), args.sql))
         }
         if (block.isError) {
-          const text = block.content?.map(c => (c.type === 'text' ? c.text : '')).join('\n') || block.error?.code || ''
+          const text = toolText(block)
           return h('div', { className: 'n2s-toolcard' }, h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-badge err' }, t('tool.failed')), h('span', null, title)),
-            args.sql && h('pre', { className: 'n2s-code', style: { marginTop: 8 } }, args.sql),
+            toolDetails(t('result.sql'), args.sql),
             h('div', { className: 'n2s-notice err', style: { marginTop: 8 } }, text))
         }
-        return h('div', { className: 'n2s-toolcard' },
+        if (meta?.why) return h('div', { className: 'n2s-toolcard' }, h(WhyView, { t, why: meta.why }))
+        if (!meta?.resultId) return h('div', { className: 'n2s-toolcard n2s-stepinfo' }, toolDetails(title, toolText(block)))
+        const content = h(React.Fragment, null,
           state === 'loading' && h('span', { className: 'n2s-spin n2s-muted' }),
           state === 'expired' && h('div', { className: 'n2s-row' }, h('span', { className: 'n2s-muted n2s-grow' }, `${meta?.title || title} · ${t('result.expired')}`),
             h('button', { type: 'button', className: 'n2s-btn small', onClick: () => load(true) }, t('result.rerun'))),
           state === 'error' && h('div', { className: 'n2s-notice err' }, result?.error),
           state === 'ok' && result && h(ResultView, {
-            result, t, compact: true, question: findQuestion(props),
+            result, t, compact: true, question,
             onFeedback: {
               sessionId: props.sessionId,
               down: (comment) => props.inputActions?.setDraft?.(fmt(t, 'fb.followup', { title: result.title || t('tool.query'), comment: comment || t('fb.followupDefault') })),
             },
           }))
+        return h('div', { className: intermediate ? 'n2s-toolcard n2s-stepinfo' : 'n2s-toolcard' },
+          intermediate ? h('details', { onToggle: e => setExpanded(e.currentTarget.open) },
+            h('summary', null, t('tool.intermediate'), ' · ', title), expanded && content) : content)
       }
+      return props => h(Nl2SqlToolView, { ...props, key: props.block.meta?.resultId ?? props.callId })
     }
-

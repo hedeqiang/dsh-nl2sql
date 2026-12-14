@@ -35,7 +35,7 @@ Agent 编写只读 SQL、执行并在对话中画图。<br>
 ## 功能
 
 **提问与分析**
-- 数据源：MySQL 5.7+、PostgreSQL、Elasticsearch（SQL），可经 SSH 隧道；也可以上传 CSV / Excel，保存为本机 SQLite。
+- 支持 MySQL 5.7+、PostgreSQL、Elasticsearch（可经 SSH 隧道）、阿里云 SLS（HTTPS）和 CSV / Excel（本机 SQLite）。
 - 表结构分析：识别表的角色、字段语义（时间 / 度量 / 枚举 / 敏感），推断表间关系，提供关系图。
 - 在任意 Harness 对话中用自然语言提问，Agent 通过 `nl2sql_*` 工具查询，结果渲染为可交互的 ECharts 图表或表格。
 - 下钻：按维度拆分、查看某个点的明细，以及「为什么变化」——比较两个时段并按维度贡献排序。
@@ -113,11 +113,31 @@ dsh plugin --profile desktop remove @hedeqiang/dsh-nl2sql
 
 ## 快速开始
 
-1. **数据问答 → 管理 → 数据源**：添加数据库，或上传 CSV / Excel。
+1. 在 **数据问答 → 管理 → 数据源** 添加连接或上传 CSV / Excel。点击 **检查全部** 可查看每个数据源的连接状态和耗时。账号有写权限时会单独提示，插件仍只执行只读查询。
 2. **表结构**：运行分析（只读取元数据和少量枚举取值样本，不会扫描整表）。
-3. **问答**：输入问题，例如「最近 30 天每天的订单量和金额」。Agent 选择表、按方言编写 SQL、执行并画图。也可以在任意对话中选择「数据问答」预设。
-4. **看板**：固定有用的图表，添加筛选，导出或发送。
+3. 在 **问答** 选择数据源，输入「最近 30 天每天的订单量和金额」，点击 **前往会话**，确认问题后发送。也可以切到 **直接写 SQL**，在当前页执行查询。
+4. 在会话中展开工具结果，点击 **SQL** 查看查询和耗时。通过 **更多操作** 提交反馈、固定到看板、导出或发送。表结构、知识库和中间查询默认收起。
 5. **业务知识**：补充词表、指标口径和已验证样例，让回答口径一致；运行评测衡量准确率。
+
+### 阿里云 SLS 日志分析
+
+1. 在 **数据问答 → 管理 → 数据源 → 新建数据源** 选择 **阿里云 SLS**。填写地域 Endpoint，例如 `cn-hongkong.log.aliyuncs.com`，不带 Project 前缀。AccessKey ID 和 Secret 都保存在 Harness 凭据库。
+2. 手填 Project 和 Logstore，或点击对应的 **加载列表** 后选择。每个数据源绑定一个日志库。建议为该库授予只读权限 [log:GetIndex](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getindex) 和 [log:GetLogStoreLogs](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getlogsv2)。只有加载列表时才需要 [log:ListProject](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listproject) 或 [log:ListLogStores](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listlogstores)。
+3. 点击 **测试连接**，插件会读取索引并对最近一分钟做计数。保存后分析表结构，试问「最近 15 分钟每分钟有多少条日志？画折线图」。表结构分析只读取索引，不自动抽取日志值。
+
+如果日志库有可统计的 HTTP 状态码字段（例如 `httpCode`），自动概览会显示有效响应数、2xx 占比、5xx 数和状态码分布。识别到数值型 `cons`、`request_time` 等字段时，还会按状态码计算均值和 P95，保留原单位。可以直接问「最近一小时与前一小时相比，2xx 占比变化了多少个百分点？哪些状态码贡献最大？」日志可能包含重试，HTTP 响应和最终订单状态要分别核实。
+
+未指定时间时默认查询最近 60 分钟，可在数据源中调整。[SQL 时间条件优先](https://help.aliyun.com/zh/sls/quick-guide-to-query-and-analysis)，建议明确起止时间。`__time__` 的单位是秒。把下例的 `app-logs` 换成实际日志库名。
+
+```sql
+SELECT date_format(from_unixtime(__time__), '%Y-%m-%d %H:%i') AS minute,
+       count(*) AS n
+FROM "app-logs"
+WHERE __time__ >= to_unixtime(now()) - 900 AND __time__ < to_unixtime(now())
+GROUP BY 1 ORDER BY 1
+```
+
+只支持单层 `SELECT`，使用双引号包住日志库名。驱动自动添加 `* |`，无需填写管道、表别名或注释。字段聚合需要开启统计。查询使用标准 SQL，最多请求三次，仍不完整则报错。日志正文可能含敏感信息，建议优先查聚合值并为正文配置访问控制。
 
 ## IM 渠道与机器人
 
@@ -151,7 +171,7 @@ NL2SQL_MCP_TOKEN=<令牌> npx -y -p @hedeqiang/dsh-nl2sql nl2sql-mcp
 
 ## 安全模型
 
-- **只读查询。** 每条语句都经过按方言的词法检查（MySQL、PostgreSQL、SQLite、Elasticsearch SQL），只允许 `SELECT` / `SHOW` / `DESCRIBE` / `EXPLAIN`；查询在只读事务中执行并有服务端超时；PostgreSQL 使用扩展协议（不接受多语句）；大结果流式读取并截断。
+- **只读查询。** 每条语句都经过按方言的词法检查。MySQL 和 PostgreSQL 使用只读事务，PostgreSQL 使用扩展协议。Elasticsearch 和 SLS 通过查询 API 读取数据。SLS 只允许在指定日志库上执行单条 `SELECT`，限制返回行数并设置请求超时。
 - **访问控制。** 允许或排除表、隐藏或脱敏字段；大表全表扫描需要确认。
 - **成员。** 数据源范围、只读角色（只能用指标库、已验证样例和看板），以及自动注入查询的行级权限——无法安全改写的查询直接拒绝。
 - **机器人回复。** IM 回复只包含结论和数据，不带按钮；拆分、为什么变化、明细、固定到看板等后续分析在 Harness 对话中进行。

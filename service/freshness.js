@@ -34,7 +34,9 @@ const OPTIONAL_NAME = /(deleted|remark|note|comment|memo|desc|extra|ext_|_ext|re
 // ------------------------------------------------------------------ pure helpers
 
 /** Best "data arrival" time column of a table: created_at > updated_at > timestamp-like > other *_at. */
-export function pickTimeColumn(table) {
+export function pickTimeColumn(table, dialect) {
+  // SLS can return a null MAX(__date__) even when __time__ has data.
+  if (dialect === 'sls') return table.columns.find(c => c.name === '__time__')
   const cands = (table?.columns ?? []).filter(c => c.roles?.includes('time') && !c.roles.includes('sensitive') && DATE_TYPES.has(String(c.dataType).toLowerCase()) && !NOT_ARRIVAL.test(c.name))
   if (!cands.length) return undefined
   const rank = (c) => {
@@ -146,6 +148,7 @@ export function nowPlusHour(dialect) {
 /** One statement computing MAX(time) of a single table (ignoring future-dated rows). */
 export function freshnessSql(dialect, table, column) {
   const C = quoteIdent(column, dialect)
+  if (dialect === 'sls') return `SELECT MAX(${C}) AS latest_at FROM ${quoteName(table, dialect)}`
   return `SELECT ${maxExpr(dialect, C, false)} AS latest_at FROM ${quoteName(table, dialect)} WHERE ${C} <= ${nowPlusHour(dialect)}`
 }
 
@@ -315,7 +318,7 @@ export const methods = {
   async measureFreshness(ds, tables, { actor, sessionId } = {}) {
     const dialect = ds.type ?? 'mysql'
     const out = {}
-    const items = tables.map(t => ({ table: t.name, column: pickTimeColumn(t)?.name, indexed: false, t })).filter(x => x.column)
+    const items = tables.map(t => ({ table: t.name, column: pickTimeColumn(t, dialect)?.name, indexed: false, t })).filter(x => x.column)
     for (const x of items) x.indexed = isIndexed(x.t, x.column)
     const restricted = Boolean(actor && actor.kind !== 'owner' && (this.rowRulesFor(actor, ds).length || actor.role === 'viewer'))
     const run = (sql, title, confirmScan) => this.runQuery({ sql, datasourceId: ds.id, title, source: 'freshness', actor, sessionId, confirmScan, governed: true })
@@ -485,7 +488,7 @@ export const methods = {
       entries = await this.measureFreshness(ds, pickTables, { actor, sessionId })
     } else {
       const store = f[ds.id] ?? {}
-      const old = pickTables.filter(t => pickTimeColumn(t) && !(store[t.name]?.checkedAt > Date.now() - 10 * 60000))
+      const old = pickTables.filter(t => pickTimeColumn(t, ds.type) && !(store[t.name]?.checkedAt > Date.now() - 10 * 60000))
       if (old.length) await this.refreshFreshness(ds, { tables: old.map(t => t.name) })
       entries = f[ds.id] ?? {}
     }

@@ -179,7 +179,7 @@ export function toolDefs(service) {
     {
       name: 'list_datasources',
       title: 'List data sources',
-      description: 'List the databases this token may query: id, name, engine (MySQL, PostgreSQL, Elasticsearch, SQLite for uploaded files), database name, description and the SQL dialect to use. Call this first.',
+      description: 'List the databases this token may query: id, name, engine (MySQL, PostgreSQL, Elasticsearch, Alibaba Cloud SLS, SQLite for uploaded files), database name, description and the SQL dialect to use. Call this first.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
     {
@@ -199,7 +199,7 @@ export function toolDefs(service) {
     {
       name: 'query',
       title: 'Run read-only SQL',
-      description: 'Execute ONE read-only SQL statement (SELECT / WITH / SHOW / EXPLAIN) on a data source, written in its dialect: MySQL (backtick identifiers; 5.7 has no CTE/window functions; ONLY_FULL_GROUP_BY), PostgreSQL (date_trunc, CTEs, window functions), Elasticsearch SQL (indices are tables, no JOINs) or SQLite. Writes, DDL, multiple statements and system catalogs are refused. Rows are capped and a time limit applies; sensitive columns may be masked; row-level rules of this token are added automatically (then subqueries/CTE/UNION are refused). Depending on the privacy setting you receive the first rows, per-column statistics, or only the row count — plus a resultId usable with drill / explain_change and as the resource nl2sql://result/{resultId}. Prefer aggregated queries.',
+      description: 'Execute ONE read-only SQL statement (SELECT / WITH / SHOW / EXPLAIN) on a data source, written in its dialect: MySQL (backtick identifiers; 5.7 has no CTE/window functions; ONLY_FULL_GROUP_BY), PostgreSQL (date_trunc, CTEs, window functions), Elasticsearch SQL (indices are tables, no JOINs), SLS SQL (one SELECT from a Logstore) or SQLite. Writes, DDL, multiple statements and system catalogs are refused. Rows are capped and a time limit applies; sensitive columns may be masked; row-level rules of this token are added automatically (then subqueries/CTE/UNION are refused). Depending on the privacy setting you receive the first rows, per-column statistics, or only the row count — plus a resultId usable with drill / explain_change and as the resource nl2sql://result/{resultId}. Prefer aggregated queries.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -819,6 +819,7 @@ export const methods = {
       const threshold = Number(this.settingsFor(ds).scanGuardRows ?? 0)
       return jsonSafe({ ...out, plan: (res.plan ?? []).slice(0, 50), scans: res.scans ?? [], scanGuard: { threshold, wouldRefuse: threshold > 0 && (res.scans ?? []).some(s => s.rows >= threshold) }, ...(rules.length ? { note: 'Row-level rules are injected when the statement runs; nested queries are then refused.' } : {}) })
     } catch (error) {
+      if (dialect === 'sls') return { ...out, admitted: false, refusal: error.message }
       return { ...out, note: `EXPLAIN failed: ${error.message}` }
     }
   },

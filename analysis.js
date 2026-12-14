@@ -9,7 +9,7 @@
  */
 
 import { timeBounds, TIME_RANGES } from './filters.js'
-import { dashDashCommentFollower } from './sql-guard.js'
+import { dashDashCommentFollower, dialectRules } from './sql-guard.js'
 
 // ------------------------------------------------------------ quoting
 
@@ -26,7 +26,7 @@ export function quoteIdent(name, dialect) {
  */
 export function quoteName(name, dialect) {
   const s = String(name)
-  if (dialect === 'elasticsearch') return quoteIdent(s, dialect)
+  if (dialect === 'elasticsearch' || dialect === 'sls') return quoteIdent(s, dialect)
   return s.split('.').map(p => quoteIdent(p, dialect)).join('.')
 }
 
@@ -79,20 +79,20 @@ const WORD_CHAR = /[\p{L}\p{N}_$]/u
 function tokenize(sql, { dialect } = {}) {
   const tokens = []
   let depth = 0
-  const backslash = dialect !== 'postgres' && dialect !== 'sqlite' && dialect !== 'elasticsearch'
+  const rules = dialectRules(dialect)
   for (let i = 0; i < sql.length;) {
     const c = sql[i]
     const n = sql[i + 1]
     if (/\s/.test(c)) { i++; continue }
     // MySQL: `--` starts a comment only when followed by a control/space character (or end); other dialects: always.
-    const dashComment = c === '-' && n === '-' && (dialect === 'postgres' || dialect === 'sqlite' || dialect === 'elasticsearch' || dashDashCommentFollower(sql[i + 2]))
-    if (dashComment || (c === '#' && dialect !== 'postgres' && dialect !== 'sqlite' && dialect !== 'elasticsearch')) { while (i < sql.length && sql[i] !== '\n') i++; continue }
+    const dashComment = c === '-' && n === '-' && (!rules.dashDashNeedsSpace || dashDashCommentFollower(sql[i + 2]))
+    if (dashComment || (c === '#' && rules.hashComment)) { while (i < sql.length && sql[i] !== '\n') i++; continue }
     if (c === '/' && n === '*') { const e = sql.indexOf('*/', i + 2); i = e < 0 ? sql.length : e + 2; continue }
     if (c === '\'' || c === '"' || c === '`') {
       const start = i
       i++
       while (i < sql.length) {
-        if (sql[i] === '\\' && c === '\'' && backslash) { i += 2; continue }
+        if (sql[i] === '\\' && c === '\'' && rules.backslashEscapes) { i += 2; continue }
         if (sql[i] === c) { if (sql[i + 1] === c) { i += 2; continue } break }
         i++
       }
@@ -291,7 +291,7 @@ export function parseSelect(sql, opts = {}) {
 const IDENT_PATH = /^\s*(?:(?:`(?:[^`]|``)*`|"(?:[^"]|"")*"|[\p{L}_][\p{L}\p{N}_$]*)\s*\.\s*)*(`(?:[^`]|``)*`|"(?:[^"]|"")*"|[\p{L}_][\p{L}\p{N}_$]*)\s*$/u
 
 /** Unquoted last part of a bare column reference, or undefined if expr is not one. */
-function bareColumnName(expr) {
+export function bareColumnName(expr) {
   const m = IDENT_PATH.exec(expr)
   return m ? unquoteIdent(m[1]) : undefined
 }
@@ -419,6 +419,8 @@ export function timeBucket(col, grain, dialect) {
       }[grain]
     case 'elasticsearch':
       return `DATE_TRUNC('${grain}', ${col})`
+    case 'sls':
+      return `date_trunc('${grain}', ${col === '"__time__"' ? 'from_unixtime(__time__)' : col})`
     default:
       return {
         day: `DATE(${col})`,
@@ -458,8 +460,13 @@ export function buildMetricSql({ metric, dialect = 'mysql', grain, dimensions = 
   if (metric.filter && String(metric.filter).trim()) where.push(`(${String(metric.filter).trim()})`)
   if (bounds && (bounds.from || bounds.to)) {
     if (!timeCol) return { error: `指标「${name}」未配置时间列，无法按时间范围过滤` }
-    if (bounds.from) where.push(`${timeCol} >= ${quoteString(bounds.from, dialect)}`)
-    if (bounds.to) where.push(`${timeCol} < ${quoteString(bounds.to, dialect)}`)
+    const boundary = date => {
+      const value = quoteString(date, dialect)
+      if (dialect !== 'sls') return value
+      return metric.timeColumn === '__time__' ? `to_unixtime(TIMESTAMP ${value})` : `TIMESTAMP ${value}`
+    }
+    if (bounds.from) where.push(`${timeCol} >= ${boundary(bounds.from)}`)
+    if (bounds.to) where.push(`${timeCol} < ${boundary(bounds.to)}`)
   }
   for (const f of Array.isArray(filters) ? filters : []) {
     if (!f || typeof f.column !== 'string' || !f.column.trim()) return { error: '过滤条件缺少列名' }

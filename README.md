@@ -35,7 +35,7 @@ English · [简体中文](README.zh-CN.md)
 ## Features
 
 **Ask and analyze**
-- Data sources: MySQL 5.7+, PostgreSQL, Elasticsearch (SQL), optionally through an SSH tunnel, and CSV / Excel uploads stored as local SQLite.
+- Connect MySQL 5.7+, PostgreSQL or Elasticsearch with optional SSH tunneling, query Alibaba Cloud SLS over HTTPS, or upload CSV / Excel into local SQLite.
 - Schema analysis: table roles, column semantics (time / measure / enum / sensitive), inferred relations and an ER graph.
 - Natural-language questions in any Harness conversation through the `nl2sql_*` agent tools; results render as interactive ECharts charts or tables.
 - Drill-down: split by a dimension, show the rows behind a point, and *why did it change* — rank dimensions by their contribution between two periods.
@@ -113,11 +113,31 @@ All dependencies ship prebuilt binaries, so no install scripts need to run.
 
 ## Quick start
 
-1. **Data Q&A → Manage → Data sources** — add a database, or upload a CSV / Excel file.
+1. Under **Data Q&A → Manage → Data sources**, add a connection or upload CSV / Excel. **Check all** shows connection status and latency per source. A write-access warning describes the account permissions. Queries remain read-only.
 2. **Schema** — run the analysis (it reads metadata and a small sample of enum values, never full tables).
-3. **Ask** — type a question, e.g. *"daily orders and revenue over the last 30 days"*. The agent picks tables, writes SQL for your dialect, runs it and draws a chart. You can also choose the *Data Q&A* preset in any conversation.
-4. **Dashboard** — pin useful charts, add filters, export or send them.
+3. Under **Ask**, choose a source, enter “Daily orders and revenue over the last 30 days”, then choose **Open chat** to review and send. **Run SQL directly** executes a query on the page.
+4. Expand the tool result in chat and select **SQL** to see the query and its duration. **More actions** includes feedback, dashboard pinning, exports and sharing. Schema, knowledge and intermediate query details start collapsed.
 5. **Knowledge** — add glossary terms, metric definitions and verified examples to make answers consistent; run an evaluation to measure accuracy.
+
+### Alibaba Cloud SLS log analysis
+
+1. Under **Data Q&A → Manage → Data sources**, add **Alibaba Cloud SLS**. Enter the regional endpoint, e.g. `cn-hongkong.log.aliyuncs.com`, without the Project prefix. Both the AccessKey ID and Secret go into the Harness credential store.
+2. Enter a Project and Logstore or use **Load list** for each. Each data source is scoped to one Logstore. Grant [log:GetIndex](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getindex) and [log:GetLogStoreLogs](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-getlogsv2) on that Logstore. The optional pickers also need [log:ListProject](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listproject) or [log:ListLogStores](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-listlogstores).
+3. Test the connection. This reads the index and counts the last minute of logs. Save, analyze the schema and ask “Chart the number of log entries per minute for the last 15 minutes.” Schema discovery reads index metadata without sampling log values.
+
+For an indexed HTTP code such as `httpCode`, the overview shows valid responses, the 2xx rate, 5xx count and status distribution. With an indexed numeric field such as `cons` or `request_time`, it also shows mean and P95 per status in the original units. Try “How did the 2xx rate change compared with the previous hour, and which codes contributed most?” Logs can include retries. Check final order status separately.
+
+The default lookback is 60 minutes and can be changed per source. [Explicit SQL time predicates take precedence](https://help.aliyun.com/en/sls/quick-guide-to-query-and-analysis). Use both bounds with Unix seconds in `__time__`. Replace `app-logs` with your Logstore name.
+
+```sql
+SELECT date_format(from_unixtime(__time__), '%Y-%m-%d %H:%i') AS minute,
+       count(*) AS n
+FROM "app-logs"
+WHERE __time__ >= to_unixtime(now()) - 900 AND __time__ < to_unixtime(now())
+GROUP BY 1 ORDER BY 1
+```
+
+Use a single flat `SELECT` with a double-quoted Logstore name. Omit table aliases, comments and search pipelines. The driver adds `* |` and uses Standard SQL. Field aggregation requires analytics enabled on the field. Incomplete results fail after three attempts. Prefer aggregates and restrict access to free-text log bodies, which can contain sensitive data.
 
 ## IM channels and bots
 
@@ -151,7 +171,7 @@ Tools: `list_datasources`, `get_schema`, `query`, `query_metric`, `search_knowle
 
 ## Security model
 
-- **Read-only queries.** Every statement passes a per-dialect lexer (MySQL, PostgreSQL, SQLite, Elasticsearch SQL) that admits only `SELECT` / `SHOW` / `DESCRIBE` / `EXPLAIN`; queries run in read-only transactions with server-side timeouts, PostgreSQL uses the extended protocol (no multi-statement strings), and large results are streamed and truncated.
+- **Read-only queries.** Every statement passes a per-dialect lexer. MySQL and PostgreSQL use read-only transactions. PostgreSQL uses the extended protocol. Elasticsearch and SLS use query APIs. SLS admits a single `SELECT` on the configured Logstore with a row cap and a request timeout.
 - **Access policies.** Allow or deny tables, hide or mask columns, and refuse full scans of large tables unless confirmed.
 - **Members.** Data source scopes, a viewer role (metric library, verified examples and dashboards only) and row-level rules that are injected into queries — queries that cannot be rewritten safely are refused.
 - **Bot replies.** IM replies carry conclusions and data only, no buttons; follow-up analysis (split, why, details, pin) happens in Harness conversations.

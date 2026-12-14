@@ -81,9 +81,8 @@
           setNav(patch)
           return true
         }, [])
-        const [selectedId, setSelectedId] = useState(null)
         useEffect(() => { refreshDatasources() }, [])
-        const ds = datasources.find(d => d.id === selectedId) ?? datasources.find(d => d.current) ?? datasources[0]
+        const ds = datasources.find(d => d.current) ?? datasources[0]
         const needsSource = loaded && datasources.length === 0 && ['schema', 'knowledge'].includes(nav.tab)
         const ask = useCallback((question) => {
           if (!ds) return
@@ -109,7 +108,7 @@
         }
         const tabBtn = (k) => h('button', { key: k, type: 'button', role: 'tab', id: `n2s-tab-${k}`, className: `n2s-tab${k === 'admin' ? ' admin' : ''}`, tabIndex: nav.tab === k ? 0 : -1, 'aria-selected': nav.tab === k, onClick: () => { guardedNav({ tab: k }) } },
           k === 'admin' && AdminIcons.settings(), t(`tab.${k}`))
-        const status = !ds ? 'off' : ds.lastTestOk === false ? 'err' : ''
+        const status = ds?.lastTestOk == null ? 'off' : ds.lastTestOk ? '' : 'err'
         const showPicker = datasources.length > 0 && nav.tab !== 'admin'
         return h('div', { className: 'n2s-page' },
           h('div', { className: 'n2s-scroll' }, h('div', { className: `n2s-content${nav.tab === 'admin' ? ' wide' : ''}` },
@@ -117,12 +116,12 @@
               h('div', { className: 'n2s-heading' },
                 h('h1', null, t('page.title')),
                 h('span', { className: 'n2s-grow' }),
-                showPicker && h('label', { className: 'n2s-dspill', title: ds ? (ds.type === 'sqlite' ? t('up.localDesc') : `${ds.user ? `${ds.user}@` : ''}${ds.host}:${ds.port}/${ds.database}`) : '' },
+                showPicker && h('label', { className: 'n2s-dspill', title: ds ? sourceLocation(t, ds) : '' },
                   h('span', { className: `n2s-dot ${status}` }),
                   h('span', { className: 'name' }, ds?.name ?? '—'),
                   ds && h('span', { className: 'meta' }, typeLabel(t, ds.type)),
                   Icon.chev(10),
-                  h('select', { 'aria-label': t('ds.select'), value: ds?.id ?? '', onChange: async (e) => { const id = e.target.value; setSelectedId(id); try { await call('setCurrent', { id }) } catch (err) { notifyError(err) } refreshDatasources() } },
+                  h('select', { 'aria-label': t('ds.select'), value: ds?.id ?? '', onChange: async (e) => { const id = e.target.value; try { await call('setCurrent', { id }) } catch (err) { notifyError(err) } refreshDatasources() } },
                     datasources.map(d => h('option', { key: d.id, value: d.id }, `${d.name} · ${typeLabel(t, d.type)}${d.type === 'sqlite' ? '' : ` · ${d.database}`}`))))),
               h('div', { className: 'n2s-tabs', role: 'tablist', 'aria-label': t('page.title'), onKeyDown: onTabKey }, PRIMARY_TABS.map(tabBtn), h('span', { className: 'n2s-grow' }), tabBtn('admin'))),
             h('div', { className: 'n2s-body', role: 'tabpanel', 'aria-labelledby': `n2s-tab-${nav.tab}` },
@@ -146,6 +145,6 @@
     }
 
     function typeLabel(t, type) {
-      return type === 'sqlite' ? t('type.sqlite') : (TYPE_LABEL[type] ?? type)
+      return type === 'sqlite' || type === 'sls' ? t(`type.${type}`) : (TYPE_LABEL[type] ?? type)
     }
 

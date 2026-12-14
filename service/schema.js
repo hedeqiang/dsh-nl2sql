@@ -104,7 +104,8 @@ export const methods = {
     for (const t of tables) t.role = classifyTable(t, relations)
 
     // Enum value sampling, bounded and opt-out through settings.
-    if (settings.sampleMode !== 'off') {
+    // Index discovery must never trigger dozens of log scans.
+    if (settings.sampleMode !== 'off' && ds.type !== 'sls') {
       const jobs = []
       for (const t of tables) {
         if (partial && !pick.has(t.name)) continue
@@ -129,6 +130,7 @@ export const methods = {
       datasourceId: ds.id,
       dialect: ds.type ?? 'mysql',
       database: ds.database,
+      ...(ds.type === 'sls' ? { endpoint: ds.host } : {}),
       version: versionRows[0]?.version ?? null,
       analyzedAt: Date.now(),
       tables,
@@ -149,7 +151,10 @@ export const methods = {
 
   async readSchemaFile(id) {
     try {
-      return reclassifySensitive(JSON.parse(await readFile(join(this.dir, `schema-${id}.json`), 'utf8')))
+      const schema = JSON.parse(await readFile(join(this.dir, `schema-${id}.json`), 'utf8'))
+      const ds = this.findDatasource(id)
+      if (ds?.type === 'sls' && (schema.endpoint !== ds.host || schema.database !== ds.database || schema.tables[0]?.name !== ds.logstore)) return undefined
+      return reclassifySensitive(schema)
     } catch {
       return undefined
     }
@@ -218,6 +223,11 @@ export const methods = {
       const dialect = DIALECTS[ds.type ?? 'mysql']
       lines.push(`${ds.type === 'elasticsearch' ? 'index pattern' : 'database'}: ${schema.database} (${dialect.label} ${schema.version ?? '?'}; write SQL in the ${dialect.sqlName} dialect), ${schema.tables.length} ${ds.type === 'elasticsearch' ? 'indices' : 'tables'}, analyzed ${new Date(schema.analyzedAt).toISOString()}`)
       lines.push(DIALECT_HINTS[ds.type ?? 'mysql'])
+      if (ds.type === 'sls') {
+        lines.push(`Default time range: last ${ds.lookbackMinutes} minutes. Explicit time predicates override this range.`)
+        const filters = schema.tables.flatMap(t => t.columns.filter(c => c.analytics === false).map(c => c.name))
+        if (filters.length) lines.push(`Filter-only fields (statistics disabled): ${filters.join(', ')}`)
+      }
       if (policyActive(this.policyFor(ds))) lines.push('access control: only the tables and columns listed here may be queried; hidden columns are omitted and system catalogs are blocked. Do not try to work around it.')
       const max = settings.schemaOverviewMax ?? 80
       const large = schema.tables.length > max

@@ -185,7 +185,7 @@ function registerTools(ctx, service) {
 
   tools.register({
     name: 'nl2sql_datasource',
-    description: 'List the configured enterprise data sources (MySQL, PostgreSQL, Elasticsearch) or choose the one this session queries. Data sources are created by the user in the Data Q&A page; you cannot create them or see passwords.',
+    description: 'List the configured enterprise data sources (MySQL, PostgreSQL, Elasticsearch, Alibaba Cloud SLS, SQLite) or choose the one this session queries. Data sources are created by the user in the Data Q&A page; you cannot create them or see passwords.',
     parameters: {
       type: 'object',
       properties: {
@@ -238,6 +238,7 @@ function registerTools(ctx, service) {
     output: {
       schema: { type: 'object' },
       render: (_args, value) => textBlock(value.text ?? JSON.stringify(value)),
+      presentationMeta: (_args, value) => Number.isInteger(value.tableCount) ? { tableCount: value.tableCount } : null,
     },
     isConcurrencySafe: () => true,
     presentCall: (args) => ({ card: 'generic', title: args?.tables?.length ? `查看表结构 ${args.tables.join(', ')}` : args?.sample ? `样例数据 ${args.sample}` : '表结构概览', kind: 'read' }),
@@ -273,13 +274,13 @@ function registerTools(ctx, service) {
 
   tools.register({
     name: 'nl2sql_query',
-    description: 'Execute ONE read-only SQL statement on the session data source, written in that source\'s dialect (see the dialect line of nl2sql_schema): MySQL (5.7 has no CTE/window functions; ONLY_FULL_GROUP_BY), PostgreSQL, or Elasticsearch SQL (indices are tables, no JOINs). Rows are capped and a server time limit applies. The full result is shown to the user as a table/chart in the conversation; you receive a resultId plus a summary or a few rows, depending on privacy settings. Prefer aggregated queries for charts.',
+    description: 'Execute ONE read-only SQL statement on the session data source, written in that source\'s dialect (see the dialect line of nl2sql_schema): MySQL (5.7 has no CTE/window functions; ONLY_FULL_GROUP_BY), PostgreSQL, Elasticsearch SQL (indices are tables, no JOINs), SLS SQL (one SELECT from the configured Logstore), or SQLite. Rows are capped and a server time limit applies. The full result is shown to the user as a table/chart in the conversation; you receive a resultId plus a summary or a few rows, depending on privacy settings. Prefer aggregated queries for charts.',
     parameters: {
       type: 'object',
       properties: {
         sql: { type: 'string', description: 'The single read-only SQL statement.' },
         title: { type: 'string', description: 'Short human title for the result, in the user\'s language.' },
-        show: { type: 'boolean', description: 'IM bot answers only: false = an intermediate / exploratory query that should not be shown in the reply card (e.g. a lookup that found nothing, a probe of the wrong table). Default true.' },
+        show: { type: 'boolean', description: 'false = an intermediate / exploratory query collapsed in chat and omitted from the IM reply card (e.g. a lookup that found nothing, a probe of the wrong table). Default true.' },
         datasource: DATASOURCE_PARAM,
         chart: chartParam,
         confirmScan: { type: 'boolean', description: 'Set true only after a scan-guard refusal when the user accepts a full scan of a large table.' },
@@ -360,7 +361,7 @@ function registerOverviewTool(ctx, service) {
     parameters: {
       type: 'object',
       properties: {
-        table: { type: 'string', description: 'Table (or Elasticsearch index) name exactly as listed by nl2sql_schema.' },
+        table: { type: 'string', description: 'Table (or Elasticsearch index / SLS Logstore) name exactly as listed by nl2sql_schema.' },
         pin: { type: 'boolean', description: 'Also pin every generated chart to the Data Q&A dashboard.' },
         datasource: DATASOURCE_PARAM,
       },
@@ -436,6 +437,7 @@ function displayMeta(result) {
   // Tool presentation metadata must be lossless JSON: drop undefined / non-finite values.
   return JSON.parse(JSON.stringify({
     resultId: result.resultId,
+    hidden: result.hidden || undefined,
     datasourceId: result.datasourceId,
     datasourceName: result.datasourceName,
     title: result.title,
@@ -460,6 +462,7 @@ function registerRpc(ctx, service) {
     deleteDatasource: (p) => service.deleteDatasource(p.id),
     setCurrent: (p) => service.setCurrent(p.id),
     testConnection: (p) => service.testConnection(p),
+    listSlsResources: (p) => service.listSlsResources(p),
     analyzeSchema: (p) => service.annotatedSchema(p.id, { refresh: Boolean(p.refresh), ...(Array.isArray(p.tables) ? { tables: p.tables.slice(0, 200) } : {}) }),
     getSettings: () => service.getSettings(),
     saveSettings: (p) => service.saveSettings(p),

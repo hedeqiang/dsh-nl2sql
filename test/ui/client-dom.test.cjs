@@ -140,32 +140,37 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
   await test('问答: onboarding checklist, suggestions, recent questions', async () => {
     await openTab('问答')
     assert.match(text(), /三步开始使用/)
-    assert.ok(document.querySelector('.n2s-step.current'), 'current step highlighted')
+    assert.match(document.querySelector('.n2s-onboard').textContent, /3\/3/)
+    assert.equal(document.querySelectorAll('.n2s-onboard .n2s-btn').length, 1)
+    assert.deepEqual(rpcCalls.filter(c => c.method === 'askSuggestions').at(-1).payload.pageSize, 3)
     assert.match(text(), /最近 30 天每天的日订单/)
     assert.match(text(), /昨天的订单量/)
     assert.match(text(), /正在使用「本地」· 2 张表/)
-    await click('不再显示')
+    await clickEl(document.querySelector('button[aria-label="不再显示"]'))
     assert.ok(rpcCalls.some((c) => c.method === 'dismissOnboarding'))
   })
 
-  await test('问答: 换一批 pages suggestions; recent delete and show more', async () => {
+  await test('问答: 换一批 pages suggestions; recent collapses and secondary actions live in a menu', async () => {
     await click('换一批'); await settle(40)
     assert.equal(rpcCalls.filter((c) => c.method === 'askSuggestions').pop().payload.offset, 2)
     assert.match(text(), /第二批问题一/)
     assert.doesNotMatch(text(), /最近 30 天每天的日订单/)
-    await clickEl(document.querySelector('button[aria-label="删除这条提问记录: 各状态订单"]'), 20)
+    await click('最近的提问')
+    assert.equal(document.querySelector('.n2s-recent'), null)
+    await click('最近的提问')
+    await menu('更多操作 · 各状态订单', '删除这条提问记录')
     await clickEl([...document.querySelectorAll('.n2s-modal button')].find((b) => b.textContent === '删除'), 40)
     const del = rpcCalls.filter((c) => c.method === 'deleteHistory').pop()
     assert.deepEqual(del.payload, { title: '各状态订单', datasourceId: 'd1' })
     assert.doesNotMatch(document.querySelector('.n2s-recent').textContent, /各状态订单/)
-    await click('显示更多'); await settle(40)
-    assert.equal(rpcCalls.filter((c) => c.method === 'askSuggestions').pop().payload.recentLimit, 18)
+    assert.equal(rpcCalls.filter((c) => c.method === 'askSuggestions').pop().payload.recentLimit, 3)
   })
 
   await test('问答: explain plan, execute, feedback form, send to Lark', async () => {
     await openTab('问答')
     await click('直接写 SQL')
-    await setValue(document.querySelectorAll('textarea')[1], 'select 1')
+    assert.ok(!document.querySelector('.n2s-askbox'))
+    await setValue(document.querySelector('.n2s-sqlbox textarea'), 'select 1')
     await click('执行计划'); assert.match(text(), /EXPLAIN/)
     await click('执行'); assert.ok(document.querySelector('.n2s-result button[aria-label="更多操作"]'), 'result toolbar')
     await clickEl(document.querySelector('button[aria-label="结果有问题"]')); assert.match(text(), /哪里不对/)
@@ -314,13 +319,55 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     await click('取消'); await click('+ 新建数据源')
     await click('PostgreSQL'); assert.match(text(), /Schema/)
     await click('Elasticsearch'); assert.match(text(), /API Key/)
+    await setValue(document.querySelectorAll('input[type=password]')[1], 'temp-key')
+    await click('MySQL'); await click('测试连接')
+    const mysql = rpcCalls.filter(r => r.method === 'testConnection').at(-1).payload
+    assert.equal(mysql.database, '')
+    assert.equal(mysql.apiKey, undefined)
+    await click('Elasticsearch')
+    assert.doesNotMatch(text(), /temp-key/)
     const det = document.querySelectorAll('details')
     assert.ok(det.length >= 2)
     await act(async () => { det[0].open = true; det[0].querySelector('input[type=checkbox]').click() }); await settle(20)
     assert.match(text(), /私钥|SSH 主机/)
     await act(async () => { det[1].querySelector('input[type=checkbox]').click() }); await settle(20)
     assert.match(text(), /统计摘要/)
+    const saved = responses.testConnection
+    responses.testConnection = { ...saved, version: 'Elasticsearch 8.17' }
     await click('测试连接'); assert.match(text(), /经 SSH 隧道/)
+    assert.match(text(), /连接成功 · Elasticsearch 8.17 · 2 个索引/)
+    responses.testConnection = saved
+    await click('取消')
+  })
+
+  await test('数据源: SLS endpoint, protected keys, optional discovery and manual values', async () => {
+    responses.listSlsResources = p => p.database ? ['web-access'] : ['demo-project']
+    await openAdmin('数据源')
+    await click('+ 新建数据源')
+    await click('阿里云 SLS')
+    assert.ok([...document.querySelectorAll('input')].some(x => x.value === 'cn-hongkong.log.aliyuncs.com'))
+    assert.doesNotMatch(text(), /SSH 主机|SSH 隧道/)
+    const secrets = document.querySelectorAll('input[type=password]')
+    assert.equal(secrets.length, 2)
+    await setValue(secrets[0], 'demo-id')
+    await setValue(secrets[1], 'demo-secret')
+    const project = document.getElementById('n2s-sls-database')
+    const logstore = document.getElementById('n2s-sls-logstore')
+    await click('加载列表', project.parentElement)
+    assert.equal(project.list.options[0].value, 'demo-project')
+    await setValue(project, 'demo-project')
+    await click('加载列表', logstore.parentElement)
+    assert.equal(logstore.list.options[0].value, 'web-access')
+    await setValue(logstore, 'web-access')
+    await click('测试连接')
+    const p = rpcCalls.filter(r => r.method === 'testConnection').at(-1).payload
+    assert.deepEqual([p.type, p.port, p.ssl, p.ssh.enabled, p.database, p.logstore, p.lookbackMinutes], ['sls', 443, true, false, 'demo-project', 'web-access', 60])
+    assert.deepEqual([p.accessKeyId, p.accessKeySecret], ['demo-id', 'demo-secret'])
+    await setValue(project, 'other-project')
+    assert.equal(logstore.value, '')
+    await click('MySQL')
+    await click('测试连接')
+    assert.doesNotMatch(JSON.stringify(rpcCalls.at(-1)), /demo-id|demo-secret/)
     await click('取消')
   })
 
@@ -391,7 +438,11 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
   await test('tool views: nl2sql_query and nl2sql_overview results', async () => {
     const tv = document.body.appendChild(document.createElement('div'))
     await act(async () => { createRoot(tv).render(React.createElement(regs['tool.call.toolview:nl2sql_query'], { phase: 'result', block: { isError: false, meta: { resultId: 'r1' }, call: { argsRaw: '{"title":"x"}' } } })) }); await settle()
-    assert.match(tv.textContent, /^T2 行·3 ms·本地/)
+    assert.match(tv.textContent, /^T2 行·本地/)
+    assert.doesNotMatch(tv.textContent, /3 ms/)
+    assert.equal(tv.querySelectorAll('.n2s-result-foot button').length, 2)
+    await clickEl(tv.querySelector('.n2s-result-foot button'))
+    assert.match(tv.textContent, /3 ms/)
     assert.match(tv.textContent, /指标卡/)
     const ov = document.body.appendChild(document.createElement('div'))
     await act(async () => { createRoot(ov).render(React.createElement(regs['tool.call.toolview:nl2sql_overview'], { phase: 'result', block: { isError: false, meta: { overview: true, table: 'orders', results: [{ resultId: 'r1', title: 'T' }, { title: 'bad', sql: 'x', error: 'boom' }] }, call: { argsRaw: '{"table":"orders"}' } } })) }); await settle()
@@ -696,6 +747,9 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
   const ds2 = { id: 'd2', name: '第二库', database: 'db2', host: 'h', port: 3306, user: 'u', current: false, schemaAnalyzedAt: 1, policy: { mode: 'all', tables: [], hiddenColumns: [], maskedColumns: [] } }
   const baseResponses = { listDatasources: responses.listDatasources, getKnowledge: responses.getKnowledge, askSuggestions: responses.askSuggestions, listHistory: responses.listHistory, filterCandidates: responses.filterCandidates, getDashboardFilters: responses.getDashboardFilters }
   responses.listDatasources = [ds, ds2]
+  responses.setCurrent = ({ id }) => {
+    responses.listDatasources = responses.listDatasources.map(d => ({ ...d, current: d.id === id }))
+  }
   responses.getKnowledge = (p) => (p.datasourceId === 'd2' ? { glossary: [{ id: 'g2', term: 'UV', synonyms: [], definition: '访客' }], metrics: [], notes: {}, examples: [] } : baseResponses.getKnowledge)
   responses.askSuggestions = (p) => ({ ...baseResponses.askSuggestions(p), examples: [`${p.datasourceId}-问题@${p.offset}`], recent: [{ id: 'r', at: Date.now(), question: `${p.datasourceId}-最近`, sessionId: 's' }] })
   await act(async () => { root.unmount() })
@@ -713,6 +767,23 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     assert.match(document.querySelector('.n2s-list2').textContent, /UV/)
     assert.ok(![...document.querySelectorAll('.n2s-card input')].some((i) => i.value === 'GMV'), 'd1 editor gone after switching')
     assert.equal(rpcCalls.filter((c) => c.method === 'saveKnowledgeItem').length, before)
+  })
+
+  await test('data sources: check all keeps the successful source and displays a failed check separately', async () => {
+    const saved = responses.testConnection
+    responses.testConnection = ({ id }) => id === 'd2' ? { ok: false, error: 'connection refused' } : saved
+    await openAdmin('数据源')
+    assert.match(text(), /未检查/)
+    const start = rpcCalls.length
+    await click('检查全部')
+    assert.deepEqual(rpcCalls.slice(start).filter(c => c.method === 'testConnection').map(c => c.payload.id).sort(), ['d1', 'd2'])
+    assert.match(text(), /已检查 2\/2 · 1 个连通 · 1 个失败/)
+    assert.match(text(), /connection refused/)
+    assert.equal(document.querySelectorAll('.n2s-sources .n2s-statusdot.err').length, 1)
+    responses.testConnection = saved
+    await menu('更多操作', '设为当前')
+    await tabEl('ask')
+    assert.equal(document.querySelector('.n2s-dspill select').value, 'd1')
   })
 
   await test('regression: Ask page never shows the previous source while the new one loads; one fetch per switch', async () => {
@@ -739,6 +810,29 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     await selectDs('d1')
   })
 
+  await test('chat: context and intermediate tools stay folded, errors remain visible', async () => {
+    const el = document.body.appendChild(document.createElement('div'))
+    const r = createRoot(el)
+    const show = async (name, block) => {
+      await act(async () => { r.render(React.createElement(regs['tool.call.toolview:nl2sql_' + name], { phase: 'result', block })) })
+      await settle()
+    }
+    for (const name of ['schema', 'knowledge', 'datasource']) {
+      await show(name, { content: [{ type: 'text', text: 'details only' }] })
+      assert.equal(el.querySelector('details').open, false)
+      assert.equal(el.querySelector('details pre').textContent, 'details only')
+    }
+    await show('schema', { isError: true, content: [{ type: 'text', text: 'visible error' }] })
+    assert.match(el.querySelector('.n2s-notice.err').textContent, /visible error/)
+    const start = rpcCalls.length
+    await show('query', { call: { argsRaw: '{"show":false}' }, meta: { resultId: 'r1' } })
+    assert.equal(el.querySelector('details').open, false)
+    assert.ok(!rpcCalls.slice(start).some(c => c.method === 'getResult'))
+    await clickEl(el.querySelector('summary'), 50)
+    assert.ok(el.querySelector('.n2s-result'))
+    await act(async () => { r.unmount() }); el.remove()
+  })
+
   await test('regression: KPI shows — for NULL; compact units chosen after rounding', async () => {
     const saved = responses.getResult
     responses.getResult = { ...result, columns: [{ name: 'a', kind: 'number' }, { name: 'b', kind: 'number' }, { name: 'c', kind: 'number' }], rows: [[null, 99995000, 99999]], chart: { type: 'kpi', y: ['a', 'b', 'c'] } }
@@ -757,7 +851,9 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     delays.pinWidget = 150
     await act(async () => { r.render(React.createElement(regs['tool.call.toolview:nl2sql_query'], { phase: 'result', block: { isError: false, meta: { resultId: 'r1' }, call: { argsRaw: '{}' } } })) }); await settle(40)
     const before = rpcCalls.filter((c) => c.method === 'pinWidget').length
-    const pinB = el.querySelector('button[aria-label="固定到看板"]')
+    assert.equal(el.querySelector('button[aria-label="固定到看板"]'), null)
+    await clickEl(el.querySelector('button[aria-label="更多操作"]'))
+    const pinB = findButton('固定到看板', document.querySelector('.n2s-menu'))
     await act(async () => { pinB.click(); pinB.click() }); await settle(200)
     assert.equal(rpcCalls.filter((c) => c.method === 'pinWidget').length - before, 1)
     delete delays.pinWidget
@@ -869,9 +965,9 @@ const MODS = candidates.find((d) => ['jsdom', 'react', 'react-dom'].every((m) =>
     await selectDs('d1'); await tabEl('ask')
     await click('直接写 SQL')
     await setValue(document.querySelector('.n2s-sqlbox textarea'), 'select 1')
-    await click('执行'); assert.ok(document.querySelector('.n2s-collapse .n2s-result'), 'result shown')
+    await click('执行'); assert.ok(document.querySelector('.n2s-direct .n2s-result'), 'result shown')
     await selectDs('d2')
-    assert.ok(!document.querySelector('.n2s-collapse .n2s-result'), 'result of d1 gone after switching')
+    assert.ok(!document.querySelector('.n2s-direct .n2s-result'), 'result of d1 gone after switching')
     await selectDs('d1')
   })
 

@@ -207,20 +207,28 @@ export function applyFilters(sql, filters, { dialect, schema, now }) {
     const candidates = refs.filter(x => x.table.columns.some(c => c.name.toLowerCase() === f.column.toLowerCase()))
     if (!candidates.length) { skipped.push({ ...f, reason: 'column not in query tables' }); continue }
     const pick = candidates.find(x => x.table.role === 'fact') ?? candidates[0]
-    const colName = pick.table.columns.find(c => c.name.toLowerCase() === f.column.toLowerCase()).name
+    const column = pick.table.columns.find(c => c.name.toLowerCase() === f.column.toLowerCase())
+    const colName = column.name
+    const unqualified = dialect === 'elasticsearch' || dialect === 'sls'
     const qualifier = pick.ref.alias
       ? quoteIdent(pick.ref.alias, dialect)
-      : (dialect === 'elasticsearch' ? null : pick.ref.name.split('.').map(p => quoteIdent(p, dialect)).join('.'))
-    const col = dialect === 'elasticsearch' && !pick.ref.alias ? quoteIdent(colName, dialect) : `${qualifier}.${quoteIdent(colName, dialect)}`
+      : (unqualified ? null : pick.ref.name.split('.').map(p => quoteIdent(p, dialect)).join('.'))
+    const col = qualifier ? `${qualifier}.${quoteIdent(colName, dialect)}` : quoteIdent(colName, dialect)
     if (f.kind === 'time') {
       const b = timeBounds(f, now)
       const parts = []
-      if (b.from) parts.push(`${col} >= ${literalFor(`${b.from}${dialect === 'elasticsearch' ? '' : ' 00:00:00'}`, dialect)}`)
-      if (b.to) parts.push(`${col} < ${literalFor(`${b.to}${dialect === 'elasticsearch' ? '' : ' 00:00:00'}`, dialect)}`)
+      const boundary = date => {
+        const value = literalFor(`${date}${dialect === 'elasticsearch' ? '' : ' 00:00:00'}`, dialect)
+        if (dialect !== 'sls') return value
+        return colName === '__time__' ? `to_unixtime(TIMESTAMP ${value})` : `TIMESTAMP ${value}`
+      }
+      if (b.from) parts.push(`${col} >= ${boundary(b.from)}`)
+      if (b.to) parts.push(`${col} < ${boundary(b.to)}`)
       if (!parts.length) { skipped.push({ ...f, reason: 'empty range' }); continue }
       predicates.push(parts.join(' AND '))
     } else {
-      predicates.push(`${col} IN (${f.values.map(v => literalFor(v, dialect)).join(', ')})`)
+      const target = dialect === 'sls' && ['bigint', 'double'].includes(column.dataType) ? `CAST(${col} AS varchar)` : col
+      predicates.push(`${target} IN (${f.values.map(v => literalFor(v, dialect)).join(', ')})`)
     }
     applied.push({ ...f, table: pick.table.name, description: describeFilter(f) })
   }
